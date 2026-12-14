@@ -1,0 +1,35 @@
+{
+  "name": "ems-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "node --import ./scripts/load-port.mjs ./node_modules/next/dist/bin/next dev --webpack -H 0.0.0.0",
+    "dev:local": "node --import ./scripts/load-port.mjs ./node_modules/next/dist/bin/next dev --webpack -H 127.0.0.1",
+    "dev:turbo": "node --import ./scripts/load-port.mjs ./node_modules/next/dist/bin/next dev -H 0.0.0.0",
+    "build": "next build",
+    "start": "node --import ./scripts/load-port.mjs ./node_modules/next/dist/bin/next start -H 0.0.0.0",
+    "lint": "eslint"
+  },
+  "dependencies": {
+    "@heroicons/react": "^2.2.0",
+    "axios": "^1.14.0",
+    "formik": "^2.4.9",
+    "next": "16.2.2",
+    "pdfjs-dist": "6.5.438",
+    "react": "19.2.4",
+    "react-dom": "19.2.4",
+    "react-hot-toast": "^2.6.0",
+    "yup": "^1.7.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4",
+    "@types/node": "^20",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "babel-plugin-react-compiler": "1.0.0",
+    "eslint": "^9",
+    "eslint-config-next": "16.2.2",
+    "tailwindcss": "^4",
+    "typescript": "^5"
+  }
+}
