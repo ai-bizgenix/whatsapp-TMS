@@ -54,6 +54,21 @@ test('active backend source cannot create policies or depend on row security set
   }
 });
 
+test('reporting storage ties receipts to the exact assignment evidence and the matching review route', () => {
+  const sql = readFileSync(path.join(root, 'src/database/migration/1795055400054-CreateTemporaryReportingResponsibilities.ts'), 'utf8')
+    .replace(/\s+/g, ' ');
+  assert.match(sql, /PRIMARY KEY \(company_id, assignment_id\)/);
+  assert.match(sql, /PRIMARY KEY \(company_id, progress_update_id\)/);
+  assert.match(sql, /CHECK \(num_nonnulls\(hierarchy_item_id, supervisor_report_id\) = 1\)/);
+  assert.match(sql, /FOREIGN KEY \(company_id, assignment_id, progress_update_id\) REFERENCES public.task_progress_updates \(company_id, assignment_id, id\)/);
+  assert.match(sql, /recipient.assignment_type = 'TEMPORARY'/);
+  assert.match(sql, /source.id::text = person.entry #>> '\{forwarding,sourceAssignmentId\}'/);
+  assert.match(sql, /h.assignment_id = r.assignment_id AND h.actor_user_id = r.supervisor_user_id/);
+  assert.match(sql, /h.event_type = 'SUPERVISOR_REPORT_SUBMITTED'/);
+  assert.match(sql, /p.recorded_at <= h.occurred_at/);
+  assert.match(sql, /UNIQUE \(company_id, assignment_id, revision, recipient_user_id\)/);
+});
+
 test('baseline refuses to create objects in a populated schema or outside a transaction', async () => {
   const migration = new CreateTmsBaseline1795055400036();
   const calls = [];

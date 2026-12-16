@@ -68,6 +68,7 @@ function fixture() {
     visible: boolean;
     failCommit: boolean;
     submitted: boolean;
+    frozen: boolean;
   } = {
     companyAllowed: true,
     assignment: assignmentId,
@@ -77,6 +78,7 @@ function fixture() {
     visible: true,
     failCommit: false,
     submitted: false,
+    frozen: false,
   };
 
   const query = jest.fn<Promise<unknown[]>, [string, unknown[]?]>(
@@ -97,7 +99,16 @@ function fixture() {
           taskId,
           employeeId,
         ]);
-        return [{ status: target.status, completedAt: target.completedAt }];
+        return [
+          {
+            status: target.status,
+            completedAt: target.completedAt,
+            frozen:
+              sql.includes(
+                'hold_request.assignment_id = task_assignments.id',
+              ) && target.frozen,
+          },
+        ];
       }
       if (sql.startsWith('SELECT id, status, department_id FROM public.tasks'))
         return [
@@ -110,7 +121,7 @@ function fixture() {
       if (sql.startsWith('SELECT id FROM public.employees'))
         return [{ id: employeeId }];
       if (sql.includes('FROM pg_catalog.pg_attribute'))
-        return [{ available: false }];
+        return [{ available: false, reschedulesAvailable: true }];
       if (sql.includes('ORDER BY t.created_at DESC, t.id'))
         return target.visible ? [{ id: taskId, status: target.status }] : [];
       if (sql.startsWith('SELECT pg_advisory_xact_lock')) return [];
@@ -322,6 +333,24 @@ function fixture() {
 }
 
 describe('task progress Drive photos', () => {
+  it('rechecks the exact assignment after upload and preserves a previous update when frozen', async () => {
+    const { service, drive, target, snapshot } = fixture();
+    await service.progress('auth', companyId, taskId, {
+      ...working,
+      requestKey: otherId,
+    });
+    drive.uploadTaskPhoto.mockImplementationOnce(async () => {
+      target.frozen = true;
+      return savedPhoto;
+    });
+    await expect(
+      service.progress('auth', companyId, taskId, working, upload),
+    ).rejects.toThrow('frozen');
+    await expect(
+      service.progress('auth', companyId, taskId, working),
+    ).rejects.toThrow('frozen');
+    expect(snapshot().progress).toHaveLength(1);
+  });
   it.each([
     ['COMPLETED', 'COMPLETED'],
     ['PROGRESS', 'IN_PROGRESS'],
@@ -682,7 +711,7 @@ describe('employee daily quick updates', () => {
     ]);
     expect(
       query.mock.calls.filter(([sql]) =>
-        sql.startsWith('SELECT pg_advisory_xact_lock'),
+        sql.includes("'employee-daily-update:'"),
       ),
     ).toHaveLength(4);
   });
@@ -730,7 +759,7 @@ describe('employee daily quick updates', () => {
     expect(snapshot().progress).toEqual([]);
     expect(
       query.mock.calls.some(([sql]) =>
-        sql.startsWith('SELECT pg_advisory_xact_lock'),
+        sql.includes("'employee-daily-update:'"),
       ),
     ).toBe(false);
   });

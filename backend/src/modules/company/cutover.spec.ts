@@ -228,7 +228,9 @@ test.each([
     const { core, statements } = mockDatabase([
       [{ company_id: ownCompany }],
       ...membershipRows(ownCompany, employeeId),
-      [],
+      [{ reschedulesAvailable: true }],
+      [], // Scoped hierarchy lock.
+      [], // No assignment belonging to this employee.
     ]);
     jest.spyOn(core, 'actor').mockResolvedValue(employee);
     const tasks = new TaskController(new TaskService(core));
@@ -246,13 +248,17 @@ test.each([
     await expect(
       tasks.progress('mock', ownCompany, user, payload),
     ).rejects.toThrow('Task not found.');
-    expect(statements.mock.calls[3]).toEqual([
+    expect(statements).toHaveBeenCalledWith(
+      expect.stringContaining('pg_advisory_xact_lock'),
+      [ownCompany],
+    );
+    expect(statements.mock.lastCall).toEqual([
       expect.stringContaining(
         'company_id = $1 AND task_id = $2 AND employee_id = $3',
       ),
       [ownCompany, user, employeeId],
     ]);
-    expect(statements).toHaveBeenCalledTimes(4);
+    expect(statements).toHaveBeenCalledTimes(6);
   },
 );
 
@@ -547,7 +553,8 @@ test('task detail and progress ignore another Employee’s identity even within 
   for (const action of ['read', 'write']) {
     const { core, statements } = mockDatabase([
       ...membershipRows(garment, employeeId),
-      ...(action === 'read' ? [[{ available: true }]] : []),
+      [{ reschedulesAvailable: true }],
+      ...(action === 'write' ? [[]] : []), // Scoped hierarchy lock.
       [],
     ]);
     jest.spyOn(core, 'actor').mockResolvedValue(employee);
@@ -567,7 +574,12 @@ test('task detail and progress ignore another Employee’s identity even within 
         ? [garment, employeeId, foreignTask]
         : [garment, foreignTask, employeeId],
     );
-    expect(statements).toHaveBeenCalledTimes(action === 'read' ? 4 : 3);
+    expect(statements).toHaveBeenCalledTimes(action === 'read' ? 4 : 5);
+    expect(
+      statements.mock.calls.some(([query]) =>
+        /\b(INSERT INTO|UPDATE public\.)/.test(query),
+      ),
+    ).toBe(false);
   }
 });
 

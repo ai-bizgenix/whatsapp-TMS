@@ -328,6 +328,27 @@ try {
     await navigate('/tasks/new?company=' + saree.id);
     await wait(`Boolean(${select(taskDepartment)}) && ${selectedValue('Company')} === ${JSON.stringify(saree.id)}`);
   };
+  const assertAssignmentLayout = async () => {
+    assert.ok(await evaluate(`(() => {
+      const header = document.querySelector('section[aria-label="Task details"] header');
+      const mode = header.querySelector('fieldset');
+      return mode.offsetHeight < 44 && parseFloat(getComputedStyle(mode).borderRadius) >= mode.offsetHeight / 2;
+    })()`), 'Assignment mode is a compact capsule');
+    assert.equal(await evaluate(`document.querySelector('section[aria-label="Task details"] details:has(> textarea)').open`), false);
+    assert.ok(await evaluate(`(() => {
+      const title = document.querySelector(${JSON.stringify(taskTitle)});
+      const titleLabel = title.labels[0].getBoundingClientRect();
+      const important = [...title.closest('section').querySelectorAll('label')]
+        .find((label) => label.textContent.trim() === 'Important').getBoundingClientRect();
+      return important.left >= titleLabel.right &&
+        Math.abs(titleLabel.top + titleLabel.height / 2 - important.top - important.height / 2) < 1;
+    })()`), 'Important shares the Task title label row');
+    assert.ok(await evaluate(`(() => {
+      const shop = (${select('Shop')}).getBoundingClientRect();
+      const department = (${select(taskDepartment)}).getBoundingClientRect();
+      return shop.right <= department.left && Math.abs(shop.top - department.top) < 1;
+    })()`), 'Shop and Task department are side by side');
+  };
   const waitWrite = (index) => until(() => writes.length > index, 'task write #' + (index + 1));
   const waitTasks = (from, check) => until(() =>
     requests.slice(from).some((entry) => entry.route === '/tasks' && entry.method === 'GET' && check(entry)), 'matching task list request');
@@ -418,6 +439,7 @@ try {
   await wait(`${selectedCount(0)} && ${selectedValue(taskDepartment)} === ${JSON.stringify(psaDepartment.id)} &&
     ${selectedValue('Shop')} === ${JSON.stringify(psa.id)}`);
   await chooseAssignee(psaOnly);
+  await assertAssignmentLayout();
   await screenshot('desktop-task-assignment');
   await type(taskTitle, 'PSA task from shop and department');
   const psaSelection = await submit('Assign task');
@@ -578,11 +600,19 @@ try {
   await viewport(360, 800);
   await openSareeCreation();
   await wait(`Boolean(${select('Shop')})`);
+  await assertAssignmentLayout();
   assert.ok(await evaluate(`(() => {
     const company = (${select('Company')});
     const header = document.querySelector('section[aria-label="Task details"] header');
-    return header.contains(company) && company.getBoundingClientRect().right <= innerWidth;
-  })()`), 'The Company selector fits within the mobile Task details header');
+    const picker = company.getBoundingClientRect();
+    const mode = header.querySelector('fieldset').getBoundingClientRect();
+    const heading = header.querySelector('h2').getBoundingClientRect();
+    const back = header.querySelector('a[title="Back to Tasks"]').getBoundingClientRect();
+    const center = (rect) => rect.top + rect.height / 2;
+    return header.contains(company) && picker.width < 176 && mode.right <= picker.left &&
+      Math.abs(center(mode) - center(picker)) < 1 &&
+      heading.right <= back.left && Math.abs(center(heading) - center(back)) < 1;
+  })()`), 'The mobile header aligns the heading with Back and the assignment mode with Company');
   await choose(taskDepartment, shared.id);
   await choose('Shop', psa.id);
   await type('input[placeholder="Enter a task title"]', 'New PSA batch task');
@@ -671,7 +701,12 @@ try {
   const draftNote = 'section[aria-label="Task details"] textarea';
   const draftImportance = 'section[aria-label="Task details"] input[type="checkbox"]';
   await type(taskTitle, draftTitle);
+  const descriptionToggle = 'section[aria-label="Task details"] details:has(> textarea) > summary';
+  assert.equal(await evaluate(`document.querySelector('${descriptionToggle}').parentElement.open`), false);
+  await click(descriptionToggle);
   await type(draftNote, draftDescription);
+  await click(descriptionToggle);
+  assert.equal(await evaluate(`document.querySelector('${descriptionToggle}').parentElement.open`), false);
   await type('input[type="date"]', '2031-01-03');
   await click(draftImportance);
   await addTask(1, 'Additional draft before company switch');
@@ -740,6 +775,7 @@ try {
     await openSareeCreation();
     await evaluate('document.querySelectorAll(\'input[name="assignment-mode"]\')[1].click()');
     await wait(`Boolean(${select(repeatFrequency)})`);
+    await assertAssignmentLayout();
     const start = await evaluate(`(() => {
       const input = (${repeatGroup('Repeat schedule')}).querySelector('input[type="date"]');
       return { value: input.value, required: input.required };
@@ -767,10 +803,19 @@ try {
 
   await viewport(360, 800);
   await openRepeat();
+  await screenshot('mobile-repeat-editor');
   await choose(repeatFrequency, 'MONTHLY');
   const month = 'Days of the month';
-  await wait(`(${repeatButtons(month)}).length === 31`);
-  for (const day of ['1', '29', '31']) await evaluate(`(${dayButton(month, day)}).click()`);
+  const monthDropdown = `(${repeatGroup(month)})?.querySelector('details')`;
+  const monthOptions = `Array.from((${monthDropdown})?.querySelectorAll('input[type="checkbox"]') ?? [])`;
+  await wait(`(${monthDropdown})?.open === false && (${monthOptions}).length === 31`);
+  await evaluate(`(${monthDropdown}).querySelector('summary').click()`);
+  await wait(`(${monthDropdown}).open`);
+  assert.deepEqual(await evaluate(`(${monthOptions}).map((input) => input.labels[0].textContent.trim())`),
+    Array.from({ length: 31 }, (_, index) => String(index + 1)));
+  for (const day of [31, 1, 29]) await evaluate(`(${monthOptions})[${day - 1}].click()`);
+  await evaluate(`(${monthDropdown}).querySelector('summary').click()`);
+  await wait(`!(${monthDropdown}).open && (${monthDropdown}).querySelector('summary').textContent.trim() === '1, 29, 31'`);
   await choose('If the month is shorter', 'LAST_DAY');
   assert.ok(await evaluate('document.documentElement.scrollWidth <= innerWidth'));
   await evaluate(`(${repeatGroup('Repeat schedule')}).scrollIntoView({ block: 'start' })`);

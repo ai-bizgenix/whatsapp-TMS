@@ -65,7 +65,7 @@ export function neonConnectionUrl(value: string | undefined): URL {
   }
   url.port = '5432';
   url.searchParams.set('sslmode', 'verify-full');
-  url.searchParams.set('connect_timeout', '30');
+  url.searchParams.set('connect_timeout', '60');
   return url;
 }
 
@@ -93,8 +93,8 @@ export function databaseOptions(env: Environment): PostgresConnectionOptions {
     schema: 'public',
     url: url.toString(),
     ssl: { rejectUnauthorized: true },
-    extra: { max: 3, enableChannelBinding: true },
-    connectTimeoutMS: 30000,
+    extra: { max: 5, enableChannelBinding: true },
+    connectTimeoutMS: 60000,
   };
 }
 

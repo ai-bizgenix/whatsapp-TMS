@@ -373,6 +373,7 @@ describe('temporary task assignment', () => {
         incompleteActiveTasks: 0,
       };
       query
+        .mockResolvedValueOnce([{ reschedulesAvailable: true }])
         .mockResolvedValueOnce([summary])
         .mockResolvedValueOnce([
           { id: taskId, temporaryEmployeeAssignments, __total: 2, __page: 2 },
@@ -396,8 +397,10 @@ describe('temporary task assignment', () => {
         summary,
       });
 
-      const [[summarySql, summaryParameters], [pageSql, parameters]] =
+      const [, [summarySql, summaryParameters], [pageSql, parameters]] =
         query.mock.calls;
+      expect(summarySql).toContain('hold_request.assignment_id = a.id');
+      expect(pageSql).toContain('COALESCE(a.rescheduled_due_at, task.due_at)');
       expect(summarySql).toContain('SELECT DISTINCT ON (a.task_id)');
       expect(summarySql).toContain('count(DISTINCT a.task_id)');
       expect(summaryParameters).toEqual([

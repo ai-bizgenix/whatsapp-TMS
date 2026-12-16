@@ -60,6 +60,7 @@ describe('dashboard scoped query contract', () => {
   let rows: unknown[];
   let hierarchyExists: boolean;
   let importanceAvailable: boolean;
+  let reschedulesAvailable: boolean;
   let tasks: TaskService;
 
   beforeEach(() => {
@@ -73,10 +74,11 @@ describe('dashboard scoped query contract', () => {
     scope = { companyId: company, companyName: 'Company', employeeId: null };
     hierarchyExists = true;
     importanceAvailable = false;
+    reschedulesAvailable = false;
     rows = [{ total: 0, pending: 0, inProgress: 0, completed: 0 }];
     query = jest.fn(async (sql: string) => {
       if (sql.includes('pg_catalog.pg_attribute'))
-        return [{ importanceAvailable }];
+        return [{ importanceAvailable, reschedulesAvailable }];
       if (sql.startsWith('SELECT id FROM public.'))
         return hierarchyExists ? [{ id: department }] : [];
       return rows;
@@ -107,6 +109,19 @@ describe('dashboard scoped query contract', () => {
   }
 
   const request = () => query.mock.calls.at(-1) as [string, unknown[]];
+
+  it('checks exact issued assignments and their effective deadlines in the Supervisor roster', async () => {
+    reschedulesAvailable = true;
+    asRole('SUPERVISOR');
+    await service.summary(phone, company, { ...day, view: 'ASSIGNED_TASKS' });
+    const [sql] = request();
+    expect(sql).toContain('hold_request.assignment_id = current_assignment.id');
+    expect(sql).toContain('hold_request.assignment_id = a.id');
+    expect(sql).toContain('roster.due_at AS "dueDate"');
+    expect(sql).toContain(
+      "'dueDate', COALESCE(a.rescheduled_due_at, t.due_at)",
+    );
+  });
 
   it.each([false, true])(
     'queries the dashboard without priority with importance storage available = %s',

@@ -12,6 +12,9 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: ['192.168.1.20', ...(devTunnelHost ? [devTunnelHost] : [])],
   devIndicators: false,
   reactCompiler: true,
+  async headers() {
+    return [{ source: '/sw.js', headers: [{ key: 'Cache-Control', value: 'no-cache' }] }];
+  },
   async rewrites() {
     if (isolatedUpstream) {
       return [{ source: '/api/:path*', destination: `${isolatedUpstream}/:path*` }];

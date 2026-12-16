@@ -529,17 +529,161 @@ describe('employee daily update', () => {
         submittedAt: '2026-12-09T10:00:00Z',
       },
     ];
-    query.mockResolvedValueOnce([
-      { localDate: previousDate, currentDate, employees },
-    ]);
+    query
+      .mockResolvedValueOnce([{ reporting: true }])
+      .mockResolvedValueOnce([
+        { localDate: previousDate, currentDate, employees },
+      ]);
     await expect(
       readDailySubmissionReport(manager, scope.companyId, previousDate),
     ).resolves.toEqual({ localDate: previousDate, employees });
-    const [sql, parameters] = query.mock.calls[0];
+    const [sql, parameters] = query.mock.calls[1];
+    expect(sql).toContain('GROUP BY tenure.employee_id');
     expect(sql).toContain(
       "m.employee_id = a.employee_id AND m.role = 'EMPLOYEE'",
     );
     expect(sql).toContain('FROM public.employees e CROSS JOIN bounds b');
     expect(parameters).toEqual([scope.companyId, previousDate]);
+  });
+
+  it('counts direct work and each collected report independently on the same task', async () => {
+    const { manager, query } = fixture();
+    const taskId = taskIds[0];
+    const reportingWork = [
+      { taskId, assignmentId: 'temporary-1', updateId: 'evidence-1' },
+      { taskId, assignmentId: 'temporary-2', updateId: null },
+    ];
+    query.mockResolvedValueOnce([
+      { ...row, eligibleTaskIds: [taskId], updatedTaskCount: 1, reportingWork },
+    ]);
+    await expect(
+      employeeDailySummary(manager, scope, actorId, currentDate, true, true),
+    ).resolves.toMatchObject({
+      eligibleTaskCount: 3,
+      updatedTaskCount: 2,
+      pendingTaskCount: 1,
+      canSubmit: false,
+    });
+    const [sql] = query.mock.calls[0];
+    expect(sql).toContain('responsibility.collector_employee_id = $3');
+    expect(sql).toContain('p.recorded_at >= tenure.since');
+    expect(sql).toContain(
+      "ORDER BY notice.revision DESC, (notice.kind = 'ADDED') DESC",
+    );
+    expect(sql).toContain('te.department_id = t.department_id');
+    expect(sql).toContain('a.completed_at >= b.day_start OR NOT EXISTS');
+  });
+
+  it('adds each temporary assignment to the receipt and publishes its exact evidence to its Supervisor', async () => {
+    const { manager, query } = fixture();
+    const taskId = taskIds[0];
+    const reportingWork = [
+      { taskId, assignmentId: 'temporary', updateId: 'evidence' },
+    ];
+    const mixed = {
+      ...row,
+      eligibleTaskIds: [taskId],
+      updatedTaskCount: 1,
+      reportingWork,
+    };
+    query
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: taskId }])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([mixed])
+      .mockResolvedValueOnce([
+        { ...receipt, eligibleTaskIds: [taskId, taskId] },
+      ])
+      .mockResolvedValueOnce([
+        { taskId, assignmentId: 'owned' },
+        { taskId, assignmentId: 'temporary' },
+      ]);
+    await expect(
+      submitEmployeeDay(manager, scope, actorId, currentDate, true, true),
+    ).resolves.toMatchObject({
+      eligibleTaskCount: 2,
+      updatedTaskCount: 2,
+      canSubmit: false,
+      receipt: { eligibleTaskIds: [taskId, taskId] },
+    });
+    expect(query.mock.calls[4][1].slice(-3)).toEqual([2, 2, [taskId, taskId]]);
+    const [sql, parameters] = query.mock.calls[5];
+    expect(sql).toContain(
+      'responsibility.supervisor_user_id, responsibility.admin_user_id',
+    );
+    expect(sql).toContain('INSERT INTO public.temporary_reporting_submissions');
+    expect(parameters.slice(-2)).toEqual([['temporary'], ['evidence']]);
+  });
+
+  it('keeps the original receipt and requires the exact late reporting assignment to be published', async () => {
+    const { manager, query } = fixture();
+    const taskId = taskIds[0];
+    const reportingWork = [
+      { taskId, assignmentId: 'late-assignment', updateId: 'fresh-evidence' },
+    ];
+    const late = {
+      ...row,
+      receipt,
+      eligibleTaskIds: [],
+      updatedTaskCount: 0,
+      reportingWork,
+    };
+    query.mockResolvedValueOnce([late]);
+    await expect(
+      employeeDailySummary(manager, scope, actorId, currentDate, true, true),
+    ).resolves.toMatchObject({
+      eligibleTaskCount: 1,
+      canSubmit: true,
+      editableReportingAssignmentIds: ['late-assignment'],
+      receipt: { eligibleTaskCount: 2 },
+    });
+    query
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([{ id: taskId }])
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([late])
+      .mockResolvedValueOnce([
+        { taskId, assignmentId: 'different-assignment' },
+      ]);
+    await expect(
+      submitEmployeeDay(manager, scope, actorId, currentDate, true, true),
+    ).rejects.toMatchObject({ status: 409 });
+    expect(
+      query.mock.calls.some(([sql]) =>
+        sql.startsWith('INSERT INTO public.employee_daily_task_submissions'),
+      ),
+    ).toBe(false);
+  });
+
+  it('checks late collection and rework against the assigned collector, including after a previous-day Done', async () => {
+    const { manager, query } = fixture();
+    query.mockResolvedValueOnce([]).mockResolvedValueOnce([
+      {
+        recordedAt: observedAt,
+        submitted: true,
+        supplementalAllowed: true,
+        outsideCompletionDay: false,
+      },
+    ]);
+    await expect(
+      checkOpenEmployeeDay(
+        manager,
+        scope,
+        previousDate,
+        {
+          taskId: taskIds[0],
+          assignmentId: 'temporary',
+          actorId,
+        },
+        true,
+      ),
+    ).resolves.toBe(observedAt);
+    const [sql] = query.mock.calls[1];
+    expect(sql).toContain(
+      'submitted.task_id = $4 AND submitted.assignment_id = $5',
+    );
+    expect(sql).toContain('responsibility.collector_employee_id = $2');
+    expect(sql).toContain('responsibility.changed_at > r.submitted_at');
+    expect(sql).toContain('rejected.assignment_id = a.id');
   });
 });

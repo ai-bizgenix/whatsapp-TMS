@@ -1,5 +1,6 @@
 import { BadRequestException, ConflictException } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
+import { unfrozenAssignment } from './task-reschedule-visibility';
 import {
   employeeReworkEvent,
   employeeTaskDepartmentAccess,
@@ -40,6 +41,12 @@ type DailyUpdateRow = {
   updatedTaskCount: number;
   reworkTaskIds?: string[];
   lateForwardedTaskIds?: string[];
+  reportingWork?: {
+    assignmentId: string;
+    taskId: string;
+    updateId: string | null;
+  }[];
+  latestReportingUpdates?: (LatestUpdate & { assignmentId: string })[];
   receipt: DailyReceipt | null;
   latestUpdates: LatestUpdate[];
 };
@@ -81,6 +88,13 @@ const eligibleAssignment = `a.started_at < b.day_end AND a.started_at <= b.obser
     AND (a.unassigned_at IS NULL OR
       (b.local_date < b.kolkata_date AND a.unassigned_at >= b.day_end))
     AND (b.local_date < b.kolkata_date OR ${employeeTaskDepartmentAccess('t', 'a.employee_id')})`;
+
+function freezeFilter(
+  available: boolean,
+  at = "LEAST(b.observed_at, b.day_end - interval '1 microsecond')",
+) {
+  return available ? `AND ${unfrozenAssignment('a', at)}` : '';
+}
 
 const ownedQuickUpdate = `p.source = 'WEB' AND p.recorded_by_user_id = $4
     AND p.kind IN ('PROGRESS', 'COMPLETED')`;
@@ -132,7 +146,9 @@ const dailyReceipt = `receipt AS (
     WHERE r.company_id = $1 AND r.employee_id = $3 AND r.local_date = b.local_date
   )`;
 
-const sameDaySupplementalUpdates = `supplemental_candidates AS (
+const sameDaySupplementalUpdates = (
+  reschedules: boolean,
+) => `supplemental_candidates AS (
     SELECT a.id AS assignment_id, a.task_id,
       ${hasUnresolvedSupervisorRework('$4', 'r.submitted_at', 'b.observed_at')} AS needs_rework,
       ${hasUnpublishedLateForward('r.submitted_at', 'b.observed_at')} AS late_forward
@@ -140,13 +156,17 @@ const sameDaySupplementalUpdates = `supplemental_candidates AS (
     JOIN public.tasks t ON t.company_id = a.company_id AND t.id = a.task_id
     CROSS JOIN bounds b CROSS JOIN receipt r
     WHERE a.company_id = r.company_id AND a.employee_id = r.employee_id AND b.local_date = b.kolkata_date
-      AND ${eligibleAssignment}
+      AND ${eligibleAssignment} ${freezeFilter(reschedules)}
   ), supplemental AS (
     SELECT * FROM supplemental_candidates WHERE needs_rework OR late_forward
   )`;
 
 // A rejection of this employee's branch invalidates only earlier evidence.
-function freshEmployeeProgress(before: string, assignmentOnly = 'false') {
+function freshEmployeeProgress(
+  before: string,
+  assignmentOnly = 'false',
+  separateReporting = false,
+) {
   return `NOT EXISTS (
       SELECT 1 FROM public.task_hierarchy_items rejected
       JOIN public.task_hierarchy_events decision
@@ -154,18 +174,104 @@ function freshEmployeeProgress(before: string, assignmentOnly = 'false') {
       WHERE rejected.company_id = a.company_id AND rejected.task_id = a.task_id
         AND rejected.employee_user_id = p.recorded_by_user_id
         AND (NOT (${assignmentOnly}) OR rejected.assignment_id = a.id)
+        ${
+          separateReporting
+            ? `AND NOT EXISTS (
+          SELECT 1 FROM public.temporary_reporting_responsibilities delegated
+          WHERE delegated.company_id = rejected.company_id AND delegated.assignment_id = rejected.assignment_id
+        )`
+            : ''
+        }
         AND ${employeeReworkEvent('decision')}
         AND decision.occurred_at >= p.recorded_at AND decision.occurred_at < ${before}
     )`;
 }
 
+const reportingJoin = `FROM public.temporary_reporting_responsibilities responsibility
+    JOIN public.task_assignments a ON a.company_id = responsibility.company_id
+      AND a.task_id = responsibility.task_id AND a.id = responsibility.assignment_id
+    JOIN public.tasks t ON t.company_id = a.company_id AND t.id = a.task_id`;
+
+const reportingDepartment = `EXISTS (SELECT 1 FROM public.temporary_employees te
+    WHERE te.company_id = a.company_id AND te.id = a.temporary_employee_id AND te.department_id = t.department_id)`;
+
+const reportingInScope = `a.assignment_type = 'TEMPORARY' AND a.unassigned_at IS NULL
+    AND t.deleted_at IS NULL AND ${reportingDepartment}
+    AND ${employeeTaskDepartmentAccess('t', 'responsibility.collector_employee_id')}`;
+
+function noReportSubmitted(before: string) {
+  return `NOT EXISTS (SELECT 1 FROM public.temporary_reporting_submissions submitted
+    WHERE submitted.company_id = a.company_id AND submitted.assignment_id = a.id
+      AND submitted.submitted_at <= ${before})`;
+}
+
+function reportingSupplemental(actor: string, receipt: string, before: string) {
+  return `((responsibility.changed_at > ${receipt} AND responsibility.changed_at <= ${before}
+      AND ${noReportSubmitted(before)})
+    OR ${hasUnresolvedSupervisorRework(actor, receipt, before)})`;
+}
+
+// Reassignment notices are persisted with the collector change. For an earlier day
+// use the last revision that day; an A-to-B change contains both removal and addition.
+const reportingDayTenure = `CROSS JOIN bounds b
+    JOIN LATERAL (
+      SELECT responsibility.collector_employee_id AS employee_id, responsibility.changed_at AS since
+      WHERE responsibility.changed_at < b.day_end
+      UNION ALL
+      SELECT member.employee_id, previous.created_at
+      FROM (
+        SELECT notice.recipient_user_id, notice.kind, notice.created_at
+        FROM public.task_reporting_notifications notice
+        WHERE notice.company_id = a.company_id AND notice.assignment_id = a.id
+          AND notice.created_at < b.day_end AND responsibility.changed_at >= b.day_end
+        ORDER BY notice.revision DESC, (notice.kind = 'ADDED') DESC LIMIT 1
+      ) previous
+      JOIN public.company_memberships member ON member.company_id = a.company_id
+        AND member.user_id = previous.recipient_user_id
+      WHERE previous.kind = 'ADDED'
+    ) tenure ON true`;
+
+const reportingEligibleDay = `tenure.since <= b.observed_at AND a.assignment_type = 'TEMPORARY'
+    AND (t.deleted_at IS NULL OR (b.local_date < b.kolkata_date AND t.deleted_at >= b.day_end))
+    AND (a.unassigned_at IS NULL OR (b.local_date < b.kolkata_date AND a.unassigned_at >= b.day_end))
+    AND (b.local_date < b.kolkata_date OR (${reportingDepartment} AND ${employeeTaskDepartmentAccess('t', 'tenure.employee_id')}))
+    AND (a.completed_at IS NULL OR a.completed_at >= b.day_start OR ${noReportSubmitted('b.day_end')})`;
+
+// Keep each temporary assignment distinct even when its collector also owns the task.
+const reportingDay = (reschedules: boolean) => `reporting_work AS (
+    SELECT a.id AS assignment_id, a.task_id,
+      CASE WHEN p.recorded_at >= b.day_start AND ${freshEmployeeProgress('b.day_end', 'true')}
+        THEN p.id END AS update_id,
+      CASE WHEN p.id IS NOT NULL AND responsibility.collector_employee_id = $3 AND ${reportingInScope} THEN jsonb_build_object(
+        'taskId', a.task_id, 'assignmentId', a.id, 'updateId', p.id, 'status', p.kind,
+        'note', p.note, 'recordedAt', p.recorded_at,
+        'hasPhoto', p.has_photo,
+        'photoWebViewLink', p.photo_drive_web_view_link) END AS latest,
+      (r.submitted_at IS NULL OR (b.local_date = b.kolkata_date AND
+        ${reportingSupplemental('$4', 'r.submitted_at', 'b.observed_at')})) AS eligible
+    ${reportingJoin}
+    ${reportingDayTenure} LEFT JOIN receipt r ON true
+    LEFT JOIN LATERAL (
+      SELECT p.id, p.kind, p.note, p.recorded_at, p.recorded_by_user_id, p.photo_drive_web_view_link,
+        (p.photo_drive_file_id IS NOT NULL OR p.photo_bytes IS NOT NULL) AS has_photo
+      FROM public.task_progress_updates p
+      WHERE p.company_id = a.company_id AND p.assignment_id = a.id AND ${ownedQuickUpdate}
+        AND p.recorded_at >= tenure.since AND p.recorded_at <= b.observed_at
+        AND p.recorded_at < b.day_end AND (b.local_date = b.kolkata_date OR p.recorded_at >= b.day_start)
+      ORDER BY p.recorded_at DESC, p.id DESC LIMIT 1
+    ) p ON true
+    WHERE a.company_id = $1 AND tenure.employee_id = $3 AND ${reportingEligibleDay} ${freezeFilter(reschedules)}
+  )`;
+
 const readDailyUpdate = (
   hierarchyAvailable: boolean,
-) => `WITH ${dailyBounds}, ${dailyReceipt}, ${hierarchyAvailable ? `${sameDaySupplementalUpdates}, ` : ''}eligible AS (
+  reportingAvailable: boolean,
+  reschedules: boolean,
+) => `WITH ${dailyBounds}, ${dailyReceipt}, ${reportingAvailable ? `${reportingDay(reschedules)},` : ''} ${hierarchyAvailable ? `${sameDaySupplementalUpdates(reschedules)}, ` : ''}eligible AS (
     SELECT DISTINCT a.task_id FROM public.task_assignments a
     JOIN public.tasks t ON t.company_id = a.company_id AND t.id = a.task_id
     CROSS JOIN bounds b
-    WHERE a.company_id = $1 AND a.employee_id = $3 AND ${eligibleAssignment}
+    WHERE a.company_id = $1 AND a.employee_id = $3 AND ${eligibleAssignment} ${freezeFilter(reschedules)}
       AND NOT EXISTS (SELECT 1 FROM receipt)
     ${hierarchyAvailable ? 'UNION SELECT task_id FROM supplemental' : ''}
   ), latest AS (
@@ -192,6 +298,15 @@ const readDailyUpdate = (
     b.observed_at::text AS "observedAt", b.next_rollover AS "nextRolloverAt",
     ARRAY(SELECT task_id FROM eligible ORDER BY task_id) AS "eligibleTaskIds",
     ${
+      reportingAvailable
+        ? `COALESCE((SELECT jsonb_agg(jsonb_build_object(
+      'assignmentId', assignment_id, 'taskId', task_id, 'updateId', update_id) ORDER BY assignment_id)
+      FROM reporting_work WHERE eligible), '[]'::jsonb) AS "reportingWork",
+    COALESCE((SELECT jsonb_agg(latest ORDER BY assignment_id) FROM reporting_work WHERE latest IS NOT NULL),
+      '[]'::jsonb) AS "latestReportingUpdates",`
+        : ''
+    }
+    ${
       hierarchyAvailable
         ? `ARRAY(SELECT task_id FROM supplemental WHERE needs_rework ORDER BY task_id) AS "reworkTaskIds",
     ARRAY(SELECT task_id FROM supplemental WHERE late_forward ORDER BY task_id) AS "lateForwardedTaskIds",`
@@ -200,7 +315,7 @@ const readDailyUpdate = (
     (SELECT count(*)::int FROM eligible e WHERE EXISTS (
       SELECT 1 FROM public.task_assignments a
       JOIN public.task_progress_updates p ON p.company_id = a.company_id AND p.assignment_id = a.id
-      WHERE a.company_id = $1 AND a.employee_id = $3 AND a.task_id = e.task_id
+      WHERE a.company_id = $1 AND a.employee_id = $3 AND a.task_id = e.task_id ${freezeFilter(reschedules)}
         AND ${ownedQuickUpdate} AND p.recorded_at >= b.day_start AND p.recorded_at < b.day_end
         ${
           hierarchyAvailable
@@ -208,7 +323,7 @@ const readDailyUpdate = (
           AND (NOT EXISTS (SELECT 1 FROM receipt) OR EXISTS (
             SELECT 1 FROM supplemental WHERE assignment_id = a.id AND p.recorded_at >= a.assigned_at
           ))
-          AND ${freshEmployeeProgress('b.day_end', 'EXISTS (SELECT 1 FROM receipt)')}`
+          AND ${freshEmployeeProgress('b.day_end', 'EXISTS (SELECT 1 FROM receipt)', reportingAvailable)}`
             : ''
         }
     )) AS "updatedTaskCount",
@@ -246,6 +361,7 @@ export async function checkOpenEmployeeDay(
   scope: DailyUpdateScope,
   completedAt?: string | null,
   target?: EmployeeUpdateTarget,
+  reportingTarget = false,
 ) {
   await lockEmployeeDay(manager, scope);
   const [day]: {
@@ -262,9 +378,21 @@ export async function checkOpenEmployeeDay(
      SELECT recorded_at::text AS "recordedAt", EXISTS (SELECT 1 FROM receipt) AS submitted,
      ($3::timestamptz IS NOT NULL AND
        ($3::timestamptz AT TIME ZONE 'Asia/Kolkata')::date <> (recorded_at AT TIME ZONE 'Asia/Kolkata')::date
+       ${
+         target && reportingTarget
+           ? `AND EXISTS (SELECT 1 FROM public.temporary_reporting_submissions submitted
+         WHERE submitted.company_id = $1 AND submitted.task_id = $4 AND submitted.assignment_id = $5)`
+           : ''
+       }
      ) AS "outsideCompletionDay"${
        target
-         ? `, EXISTS (
+         ? reportingTarget
+           ? `, EXISTS (
+       SELECT 1 ${reportingJoin} CROSS JOIN receipt r
+       WHERE a.company_id = $1 AND responsibility.collector_employee_id = $2 AND a.task_id = $4 AND a.id = $5
+         AND ${reportingInScope} AND ${reportingSupplemental('$6', 'r.submitted_at', 'work_time.recorded_at')}
+     ) AS "supplementalAllowed"`
+           : `, EXISTS (
        SELECT 1 FROM public.task_assignments a
        JOIN public.tasks t ON t.company_id = a.company_id AND t.id = a.task_id
        CROSS JOIN receipt r
@@ -299,9 +427,15 @@ async function readDay(
   actorId: string,
   date: string | null,
   hierarchyAvailable: boolean,
+  reportingAvailable: boolean,
+  reschedules: boolean,
 ) {
   const [row]: DailyUpdateRow[] = await manager.query(
-    readDailyUpdate(hierarchyAvailable),
+    readDailyUpdate(
+      hierarchyAvailable,
+      hierarchyAvailable && reportingAvailable,
+      reschedules,
+    ),
     [scope.companyId, date, scope.employeeId, actorId],
   );
   if (row.localDate > row.currentDate)
@@ -312,16 +446,20 @@ async function readDay(
 function summaryOf(row: DailyUpdateRow) {
   const { receipt } = row;
   const hasSupplemental = Boolean(
-    row.reworkTaskIds?.length || row.lateForwardedTaskIds?.length,
+    row.reworkTaskIds?.length ||
+    row.lateForwardedTaskIds?.length ||
+    (receipt && row.reportingWork?.length),
   );
   const eligibleTaskCount =
     receipt && !hasSupplemental
       ? receipt.eligibleTaskCount
-      : row.eligibleTaskIds.length;
+      : row.eligibleTaskIds.length + (row.reportingWork?.length ?? 0);
   const updatedTaskCount =
     receipt && !hasSupplemental
       ? receipt.updatedTaskCount
-      : row.updatedTaskCount;
+      : row.updatedTaskCount +
+        (row.reportingWork?.filter(({ updateId }) => updateId !== null)
+          .length ?? 0);
   const pendingTaskCount = eligibleTaskCount - updatedTaskCount;
   return {
     localDate: row.localDate,
@@ -339,6 +477,16 @@ function summaryOf(row: DailyUpdateRow) {
       ? { ...receipt, submittedAt: new Date(receipt.submittedAt).toISOString() }
       : null,
     latestUpdates: row.latestUpdates,
+    ...(row.latestReportingUpdates?.length
+      ? { latestReportingUpdates: row.latestReportingUpdates }
+      : {}),
+    ...(receipt && row.reportingWork?.length
+      ? {
+          editableReportingAssignmentIds: row.reportingWork.map(
+            ({ assignmentId }) => assignmentId,
+          ),
+        }
+      : {}),
     ...(row.reworkTaskIds?.length ? { reworkTaskIds: row.reworkTaskIds } : {}),
     ...(row.lateForwardedTaskIds?.length
       ? { lateForwardedTaskIds: row.lateForwardedTaskIds }
@@ -352,9 +500,19 @@ export async function employeeDailySummary(
   actorId: string,
   date: string | null,
   hierarchyAvailable = false,
+  reportingAvailable = false,
+  reschedules = false,
 ) {
   return summaryOf(
-    await readDay(manager, scope, actorId, date, hierarchyAvailable),
+    await readDay(
+      manager,
+      scope,
+      actorId,
+      date,
+      hierarchyAvailable,
+      reportingAvailable,
+      reschedules,
+    ),
   );
 }
 
@@ -363,17 +521,29 @@ async function lockEmployeeTasks(
   scope: DailyUpdateScope,
   actorId: string,
   date: string | null,
+  reportingAvailable: boolean,
+  reschedules: boolean,
 ) {
   const rows: { id: string }[] = await manager.query(
-    `WITH ${dailyBounds}, ${dailyReceipt}, ${sameDaySupplementalUpdates}
+    `WITH ${dailyBounds}, ${dailyReceipt}, ${sameDaySupplementalUpdates(reschedules)}
      SELECT t.id FROM public.tasks t CROSS JOIN bounds b
      WHERE t.company_id = $1 AND b.local_date = b.kolkata_date
-       AND (NOT EXISTS (SELECT 1 FROM receipt) OR EXISTS (SELECT 1 FROM supplemental WHERE task_id = t.id))
+       AND ((NOT EXISTS (SELECT 1 FROM receipt) OR EXISTS (SELECT 1 FROM supplemental WHERE task_id = t.id))
        AND EXISTS (
          SELECT 1 FROM public.task_assignments a
          WHERE a.company_id = t.company_id AND a.task_id = t.id AND a.employee_id = $3
            AND a.unassigned_at IS NULL AND (a.completed_at IS NULL OR a.completed_at >= b.day_start)
-       )
+           ${freezeFilter(reschedules)}
+       )${
+         reportingAvailable
+           ? ` OR EXISTS (
+         SELECT 1 FROM public.temporary_reporting_responsibilities responsibility
+         JOIN public.task_assignments a ON a.company_id = responsibility.company_id AND a.id = responsibility.assignment_id
+         WHERE responsibility.company_id = t.company_id AND responsibility.task_id = t.id
+           AND responsibility.collector_employee_id = $3 AND ${reportingInScope} ${freezeFilter(reschedules)}
+       )`
+           : ''
+       })
      ORDER BY t.id FOR UPDATE OF t`,
     [scope.companyId, date, scope.employeeId, actorId],
   );
@@ -385,9 +555,13 @@ async function publishEmployeeHierarchyUpdates(
   scope: DailyUpdateScope,
   actorId: string,
   row: DailyUpdateRow,
+  reportingAvailable: boolean,
+  reschedules: boolean,
 ) {
-  const published: { taskId: string }[] = await manager.query(
-    `WITH day AS (
+  const reporting = row.reportingWork ?? [];
+  const published: { taskId: string; assignmentId?: string }[] =
+    await manager.query(
+      `WITH day AS (
        SELECT $2::date AS local_date,
          $2::date::timestamp AT TIME ZONE 'Asia/Kolkata' AS day_start,
          $4::timestamptz AS submitted_at
@@ -416,7 +590,7 @@ async function publishEmployeeHierarchyUpdates(
            AND p.kind IN ('PROGRESS', 'COMPLETED')
            AND p.recorded_at >= b.day_start AND p.recorded_at <= b.submitted_at
            ${row.receipt ? 'AND p.recorded_at >= a.assigned_at' : ''}
-           AND ${freshEmployeeProgress('b.submitted_at', row.receipt ? 'true' : undefined)}
+           AND ${freshEmployeeProgress('b.submitted_at', row.receipt ? 'true' : undefined, reportingAvailable)}
          ORDER BY p.recorded_at DESC, p.id DESC LIMIT 1
        ) evidence ON true
        LEFT JOIN LATERAL (
@@ -426,11 +600,39 @@ async function publishEmployeeHierarchyUpdates(
          ORDER BY h.occurred_at DESC, h.id DESC LIMIT 1
        ) provenance ON assigner.role = 'SUPERVISOR'
        WHERE a.company_id = $1 AND a.task_id = ANY($3::uuid[]) AND a.employee_id = $5
-         AND a.started_at <= b.submitted_at AND a.unassigned_at IS NULL
+         AND a.started_at <= b.submitted_at AND a.unassigned_at IS NULL ${freezeFilter(reschedules, 'b.submitted_at')}
          AND (a.completed_at IS NULL OR a.completed_at >= b.day_start)
          AND ${employeeTaskDepartmentAccess('t', 'a.employee_id')}
+       ${
+         reportingAvailable
+           ? `UNION ALL
+       SELECT a.company_id, a.task_id, a.id, $6::uuid, b.local_date, p.id,
+         responsibility.supervisor_user_id, responsibility.admin_user_id, 'SUPERVISOR_REVIEW'
+       ${reportingJoin}
+       JOIN unnest($7::uuid[], $8::uuid[]) selected(assignment_id, update_id) ON selected.assignment_id = a.id
+       JOIN public.task_progress_updates p ON p.company_id = a.company_id AND p.assignment_id = a.id
+         AND p.id = selected.update_id AND p.recorded_by_user_id = $6 AND p.source = 'WEB'
+         AND p.kind IN ('PROGRESS', 'COMPLETED') AND p.recorded_at >= responsibility.changed_at
+       CROSS JOIN day b
+       WHERE a.company_id = $1 AND responsibility.collector_employee_id = $5 AND ${reportingInScope}
+         ${freezeFilter(reschedules, 'b.submitted_at')}
+         AND p.recorded_at >= b.day_start AND p.recorded_at <= b.submitted_at
+         AND ${freshEmployeeProgress('b.submitted_at', 'true')}`
+           : ''
+       }
        ON CONFLICT (company_id, progress_update_id) DO NOTHING
        RETURNING *
+     ${
+       reportingAvailable
+         ? `), recorded AS (
+       INSERT INTO public.temporary_reporting_submissions (
+         company_id, task_id, assignment_id, progress_update_id, submitted_by_user_id, hierarchy_item_id, submitted_at
+       )
+       SELECT company_id, task_id, assignment_id, progress_update_id, employee_user_id, id, $4::timestamptz
+       FROM created WHERE assignment_id = ANY($7::uuid[])
+       RETURNING assignment_id`
+         : ''
+     }
      ), superseded AS (
        UPDATE public.task_hierarchy_items previous
        SET stage = 'SUPERSEDED', revision = previous.revision + 1, updated_at = clock_timestamp()
@@ -456,18 +658,33 @@ async function publishEmployeeHierarchyUpdates(
        )
        SELECT company_id, task_id, assignment_id, id, employee_user_id, 'EMPLOYEE',
          event_type, stage, recipient_user_id, revision, local_date FROM review_events
-       RETURNING task_id, event_type
+       RETURNING task_id, assignment_id, event_type
      )
-     SELECT task_id AS "taskId" FROM inserted_events WHERE event_type = 'EMPLOYEE_UPDATE_RECEIVED'`,
-    [
-      scope.companyId,
-      row.localDate,
-      row.eligibleTaskIds,
-      row.observedAt,
-      scope.employeeId,
-      actorId,
-    ],
-  );
+     SELECT task_id AS "taskId", assignment_id AS "assignmentId" FROM inserted_events WHERE event_type = 'EMPLOYEE_UPDATE_RECEIVED'`,
+      [
+        scope.companyId,
+        row.localDate,
+        row.eligibleTaskIds,
+        row.observedAt,
+        scope.employeeId,
+        actorId,
+        ...(reportingAvailable
+          ? [
+              reporting.map(({ assignmentId }) => assignmentId),
+              reporting.map(({ updateId }) => updateId),
+            ]
+          : []),
+      ],
+    );
+  if (reporting.length) {
+    const submitted = new Set(
+      published.map(({ assignmentId }) => assignmentId),
+    );
+    if (reporting.some(({ assignmentId }) => !submitted.has(assignmentId)))
+      throw new ConflictException(
+        'Your reports changed. Review today’s updates and submit again.',
+      );
+  }
   return published;
 }
 
@@ -477,19 +694,41 @@ export async function submitEmployeeDay(
   actorId: string,
   date: string | null,
   hierarchyAvailable = false,
+  reportingAvailable = false,
+  reschedules = false,
 ) {
   let lockedTasks: Set<string> | undefined;
   if (hierarchyAvailable) {
     await lockHierarchyCompany(manager, scope.companyId);
-    lockedTasks = await lockEmployeeTasks(manager, scope, actorId, date);
+    lockedTasks = await lockEmployeeTasks(
+      manager,
+      scope,
+      actorId,
+      date,
+      reportingAvailable,
+      reschedules,
+    );
   }
   await lockEmployeeDay(manager, scope);
-  const row = await readDay(manager, scope, actorId, date, hierarchyAvailable);
+  const row = await readDay(
+    manager,
+    scope,
+    actorId,
+    date,
+    hierarchyAvailable,
+    reportingAvailable,
+    reschedules,
+  );
+  const eligibleTaskIds = [
+    ...row.eligibleTaskIds,
+    ...(row.reportingWork ?? []).map(({ taskId }) => taskId),
+  ];
   const summary = summaryOf(row);
   if (
     summary.receipt &&
     !row.reworkTaskIds?.length &&
-    !row.lateForwardedTaskIds?.length
+    !row.lateForwardedTaskIds?.length &&
+    !row.reportingWork?.length
   )
     return summary;
   if (row.localDate !== row.currentDate)
@@ -501,6 +740,8 @@ export async function submitEmployeeDay(
         actorId,
         null,
         hierarchyAvailable,
+        reportingAvailable,
+        reschedules,
       )),
     });
   if (!summary.canSubmit)
@@ -510,10 +751,7 @@ export async function submitEmployeeDay(
         : 'You have no eligible tasks to submit today.',
       ...summary,
     });
-  if (
-    lockedTasks &&
-    row.eligibleTaskIds.some((taskId) => !lockedTasks.has(taskId))
-  )
+  if (lockedTasks && eligibleTaskIds.some((taskId) => !lockedTasks.has(taskId)))
     throw new ConflictException({
       message:
         'Your eligible tasks changed. Review today’s updates and submit again.',
@@ -526,15 +764,29 @@ export async function submitEmployeeDay(
       scope,
       actorId,
       row,
+      reportingAvailable,
+      reschedules,
     );
-    const publishedTaskIds = new Set(published.map(({ taskId }) => taskId));
+    const reportingIds = new Set(
+      row.reportingWork?.map(({ assignmentId }) => assignmentId),
+    );
+    const publishedTaskIds = new Set(
+      published
+        .filter(({ assignmentId }) => !reportingIds.has(assignmentId))
+        .map(({ taskId }) => taskId),
+    );
     if (row.eligibleTaskIds.some((taskId) => !publishedTaskIds.has(taskId)))
       throw new ConflictException({
         message:
           'Your eligible tasks changed. Review today’s updates and submit again.',
         ...summary,
       });
-    return summaryOf({ ...row, reworkTaskIds: [], lateForwardedTaskIds: [] });
+    return summaryOf({
+      ...row,
+      reworkTaskIds: [],
+      lateForwardedTaskIds: [],
+      reportingWork: [],
+    });
   }
 
   const [receipt]: DailyReceipt[] = await manager.query(
@@ -550,12 +802,19 @@ export async function submitEmployeeDay(
       row.observedAt,
       summary.eligibleTaskCount,
       summary.updatedTaskCount,
-      row.eligibleTaskIds,
+      eligibleTaskIds,
     ],
   );
   if (hierarchyAvailable)
-    await publishEmployeeHierarchyUpdates(manager, scope, actorId, row);
-  return summaryOf({ ...row, receipt });
+    await publishEmployeeHierarchyUpdates(
+      manager,
+      scope,
+      actorId,
+      row,
+      reportingAvailable,
+      reschedules,
+    );
+  return summaryOf({ ...row, receipt, reportingWork: [] });
 }
 
 type DailySubmissionReportRow = {
@@ -575,17 +834,34 @@ export async function readDailySubmissionReport(
   companyId: string,
   date: string,
 ) {
+  const [schema]: { reporting: boolean; reschedules: boolean }[] =
+    await manager.query(
+      `SELECT to_regclass('public.temporary_reporting_responsibilities') IS NOT NULL AS reporting,
+       to_regclass('public.task_reschedule_requests') IS NOT NULL AS reschedules`,
+    );
   const [report]: DailySubmissionReportRow[] = await manager.query(
-    `WITH ${dailyBounds}, required AS (
+    `WITH ${dailyBounds}, required_counts AS (
        SELECT a.employee_id, count(DISTINCT a.task_id)::int AS eligible_task_count
        FROM public.task_assignments a
        JOIN public.tasks t ON t.company_id = a.company_id AND t.id = a.task_id
        CROSS JOIN bounds b
-       WHERE a.company_id = $1 AND ${eligibleAssignment} AND EXISTS (
+       WHERE a.company_id = $1 AND ${eligibleAssignment} ${freezeFilter(schema.reschedules)} AND EXISTS (
          SELECT 1 FROM public.company_memberships m
          WHERE m.company_id = a.company_id AND m.employee_id = a.employee_id AND m.role = 'EMPLOYEE'
        )
        GROUP BY a.employee_id
+       ${
+         schema.reporting
+           ? `UNION ALL
+       SELECT tenure.employee_id, count(*)::int
+       ${reportingJoin} ${reportingDayTenure}
+       WHERE a.company_id = $1 AND tenure.employee_id IS NOT NULL AND ${reportingEligibleDay} ${freezeFilter(schema.reschedules)}
+       GROUP BY tenure.employee_id`
+           : ''
+       }
+     ), required AS (
+       SELECT employee_id, sum(eligible_task_count)::int AS eligible_task_count
+       FROM required_counts GROUP BY employee_id
      ), submission_status AS (
        SELECT e.id AS "employeeId", e.name AS "employeeName",
          CASE WHEN r.submitted_at IS NULL THEN 'NOT_SUBMITTED' ELSE 'SUBMITTED' END AS status,

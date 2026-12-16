@@ -3,7 +3,7 @@ import { Fragment } from 'react';
 type Person = { id: string; name: string; active?: boolean };
 
 export function TemporaryEmployeeBadge() {
-  return <span className="inline-block rounded-full bg-[var(--workspace-accent-soft)] px-2 py-0.5 text-xs font-semibold text-[var(--workspace-primary)]">Temporary</span>;
+  return <span className="inline-block rounded-full bg-violet-100 px-2 py-0.5 text-xs font-semibold text-violet-900">Temporary</span>;
 }
 
 export function TaskAssigneeNames({ employees, temporaryEmployees = [], empty = 'Unassigned' }: {

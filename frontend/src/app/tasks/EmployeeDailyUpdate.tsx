@@ -35,6 +35,8 @@ export type EmployeeDailySummary = {
     eligibleTaskIds: string[];
   } | null;
   latestUpdates: EmployeeLatestUpdate[];
+  latestReportingUpdates?: (EmployeeLatestUpdate & { assignmentId: string })[];
+  editableReportingAssignmentIds?: string[];
 };
 
 type DailyState = {
@@ -78,7 +80,7 @@ export function useEmployeeDailyUpdate(companyId?: string, sessionScope?: string
           summary: fresh,
           loading: false,
           submitError: existing?.summary?.localDate === fresh.localDate &&
-            (fresh.status === 'NOT_SUBMITTED' || fresh.reworkTaskIds?.length || fresh.lateForwardedTaskIds?.length)
+            (fresh.status === 'NOT_SUBMITTED' || fresh.reworkTaskIds?.length || fresh.lateForwardedTaskIds?.length || fresh.editableReportingAssignmentIds?.length)
             ? existing.submitError : undefined,
         };
       });
@@ -175,7 +177,7 @@ export function useEmployeeDailyUpdate(companyId?: string, sessionScope?: string
     loadError: current?.loadError,
     submitError: current?.submitError,
     notice: summary?.status === 'SUBMITTED' && current?.noticeDate === summary.localDate &&
-      !summary.reworkTaskIds?.length && !summary.lateForwardedTaskIds?.length
+      !summary.reworkTaskIds?.length && !summary.lateForwardedTaskIds?.length && !summary.editableReportingAssignmentIds?.length
       ? successMessage : undefined,
   };
 }

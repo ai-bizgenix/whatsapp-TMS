@@ -104,14 +104,20 @@ function ScopedRepeatTasksWorkspace({ companyId, scheduleId }: { companyId?: str
       <div className="min-w-0 flex-1">
         <DashboardTopbar title={scheduleId ? 'Edit repeat task' : 'Repeat Tasks'} initials={viewer?.name.charAt(0) ?? 'A'}
           navigationOpen={sidebarOpen} onMenuOpen={() => setSidebarOpen(true)} />
-        <div className="workspace-content space-y-4">
+        <div className="workspace-content space-y-3 sm:space-y-4">
           {scheduleId ? (
             <Link href={listHref} className="overview-text-action">Back to Repeat Tasks</Link>
           ) : (
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              {admin ? <CompanyPicker compact disabled={Boolean(pending)} /> : null}
-              {companyId ? <Link href="/tasks/new?repeat=1&back=repeat" className="workspace-primary workspace-compact-action ml-auto">
-                <PlusIcon aria-hidden="true" className="size-4" /> Create Repeat Task
+            <div className="flex items-center gap-2 sm:flex-wrap sm:justify-between sm:gap-3">
+              {admin ? (
+                <div className="min-w-0 max-sm:w-44 max-sm:[&>div]:w-full max-sm:[&_svg]:left-2 max-sm:[&_:is(select,p)]:pl-7">
+                  <CompanyPicker compact disabled={Boolean(pending)} />
+                </div>
+              ) : null}
+              {companyId ? <Link href="/tasks/new?repeat=1&back=repeat" aria-label="Create Repeat Task"
+                className={`workspace-primary workspace-compact-action ${admin ? 'sm:ml-auto' : 'ml-auto'}`}>
+                <PlusIcon aria-hidden="true" className="size-5 sm:size-4" />
+                <span className="sr-only sm:not-sr-only">Create Repeat Task</span>
               </Link> : null}
             </div>
           )}
@@ -129,7 +135,7 @@ function ScopedRepeatTasksWorkspace({ companyId, scheduleId }: { companyId?: str
             <>
               <dl className="grid grid-cols-3 gap-2 sm:gap-4">
                 {[['Total', items.length], ['Running', running], ['Paused', paused]].map(([label, count]) => (
-                  <div key={label} className="workspace-panel min-w-0 px-3 py-3 sm:px-4">
+                  <div key={label} className="workspace-panel min-w-0 px-3 py-2 sm:px-4 sm:py-3">
                     <dt className="text-sm text-[var(--muted)]">{label}</dt>
                     <dd className="text-xl font-semibold">{count}</dd>
                   </div>
@@ -140,12 +146,12 @@ function ScopedRepeatTasksWorkspace({ companyId, scheduleId }: { companyId?: str
               {!items.length ? <p className="workspace-panel p-4 text-sm text-[var(--muted)]">No repeat tasks in this workspace.</p> : (
                 <ul aria-label="Repeat task schedules" className="space-y-2">
                   {items.map((schedule) => (
-                    <li key={schedule.id} className="workspace-panel flex flex-wrap items-start gap-4 p-4">
-                      <div className="min-w-0 flex-[1_1_12rem] space-y-1">
-                        <h2 className="font-semibold [overflow-wrap:anywhere]">{schedule.title}</h2>
-                        <p className="text-sm text-[var(--muted)]">{repeatTaskStatus(schedule)}</p>
+                    <li key={schedule.id} className="workspace-panel flex flex-wrap items-start gap-2 p-3 sm:gap-4 sm:p-4">
+                      <div className="flex min-w-0 flex-[1_1_12rem] items-baseline gap-2 sm:block sm:space-y-1">
+                        <h2 className="min-w-0 flex-1 font-semibold [overflow-wrap:anywhere]">{schedule.title}</h2>
+                        <p className="shrink-0 text-sm text-[var(--muted)]">{repeatTaskStatus(schedule)}</p>
                       </div>
-                      <dl className="grid min-w-0 flex-[3_1_25rem] grid-cols-1 gap-3 text-sm sm:grid-cols-3">
+                      <dl className="grid min-w-0 flex-[3_1_25rem] grid-cols-3 gap-2 text-xs sm:gap-3 sm:text-sm">
                         <div className="min-w-0">
                           <dt className="font-medium">Assignees</dt>
                           <dd className="text-[var(--muted)] [overflow-wrap:anywhere]">{schedule.assignees.map(({ name }) => name).join(', ') || 'None listed'}</dd>
@@ -164,7 +170,7 @@ function ScopedRepeatTasksWorkspace({ companyId, scheduleId }: { companyId?: str
                           ) : '—'}</dd>
                         </div>
                       </dl>
-                      <div className="flex flex-wrap items-center gap-3">
+                      <div className="flex flex-wrap items-center gap-2 sm:gap-3">
                         {schedule.nextExecutionDate ? <button type="button" className="overview-outline-action min-h-11" disabled={Boolean(pending)}
                           aria-label={`${schedule.isActive ? 'Pause' : 'Start Again'} ${schedule.title}`}
                           onClick={() => void toggle(schedule)}>

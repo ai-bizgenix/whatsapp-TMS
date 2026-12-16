@@ -3,6 +3,11 @@ import type { EntityManager } from 'typeorm';
 import { id } from '../core/core.service';
 import { employeeInCompanyDepartment } from '../core/supervisor-scope';
 import { taskDeletionAvailable } from '../task/task-visibility';
+import {
+  actionableTask,
+  reschedulesAvailable,
+  unfrozenAssignment,
+} from '../task/task-reschedule-visibility';
 
 export type DailyReportQuery = {
   startDate?: string;
@@ -48,9 +53,10 @@ function reportingPeriod(query: DailyReportQuery): ReportPeriod | null {
   return { startDate, endDate };
 }
 
-const liveSummary = (deletedTasksAvailable: boolean) => `
+const liveSummary = (deletedTasksAvailable: boolean, reschedules: boolean) => `
   WITH tasks_in_scope AS (
-    SELECT t.id, t.status, t.department_id
+    SELECT t.id, t.status, t.department_id,
+      ${reschedules ? actionableTask('t') : 'true'} AS actionable
     FROM public.tasks t
     WHERE t.company_id = $1 ${deletedTasksAvailable ? 'AND t.deleted_at IS NULL' : ''}
       AND ($2::uuid IS NULL OR t.department_id = $2 OR (t.department_id IS NULL AND EXISTS (
@@ -64,6 +70,7 @@ const liveSummary = (deletedTasksAvailable: boolean) => `
       count(*) FILTER (WHERE a.status = 'COMPLETED')::int AS completed
     FROM tasks_in_scope t
     JOIN public.task_assignments a ON a.company_id = $1 AND a.task_id = t.id AND a.unassigned_at IS NULL
+      ${reschedules ? `AND ${unfrozenAssignment('a')}` : ''}
     JOIN public.employees e ON e.company_id = a.company_id AND e.id = a.employee_id
     WHERE $2::uuid IS NULL OR ${employeeInCompanyDepartment('e', '$2')}
     GROUP BY a.employee_id
@@ -78,10 +85,21 @@ const liveSummary = (deletedTasksAvailable: boolean) => `
       )
     )))
   )
-  SELECT (SELECT count(*)::int FROM tasks_in_scope WHERE status = 'IN_PROGRESS') AS "totalPendingTasks",
+  SELECT (SELECT count(*)::int FROM tasks_in_scope t WHERE status = 'IN_PROGRESS' AND actionable
+    ${
+      reschedules
+        ? `AND ($2::uuid IS NULL OR t.department_id IS NOT NULL OR EXISTS (
+      SELECT 1 FROM public.task_assignments a
+      JOIN public.employees e ON e.company_id = a.company_id AND e.id = a.employee_id
+      WHERE a.company_id = $1 AND a.task_id = t.id AND a.unassigned_at IS NULL
+        AND ${employeeInCompanyDepartment('e', '$2')}
+      HAVING bool_or(${unfrozenAssignment('a')} AND a.status = 'IN_PROGRESS') OR bool_and(${unfrozenAssignment('a')})
+    ))`
+        : ''
+    }) AS "totalPendingTasks",
     COALESCE((SELECT jsonb_agg(report_employees ORDER BY lower("employeeName"), "employeeId") FROM report_employees), '[]'::jsonb) AS "employeeTaskBreakdown"`;
 
-const historicalSummary = `
+const historicalSummary = (reschedules: boolean) => `
   WITH bounds AS (
     SELECT $2::date::timestamp AT TIME ZONE 'Asia/Kolkata' AS window_start,
       LEAST(($3::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata', now()) AS cutoff,
@@ -90,6 +108,7 @@ const historicalSummary = `
     SELECT t.id AS task_id, a.employee_id,
       (a.unassigned_at IS NULL OR a.unassigned_at >= b.cutoff)
         AND (a.completed_at IS NULL OR a.completed_at >= b.cutoff)
+        ${reschedules ? `AND ${unfrozenAssignment('a', "(b.cutoff - interval '1 microsecond')")}` : ''}
         AND (NOT b.has_placement OR (t.updated_at < b.cutoff
           AND ($4::uuid IS NULL OR t.department_id = $4))) AS open,
       a.completed_at >= b.window_start AND a.completed_at < b.cutoff
@@ -149,17 +168,18 @@ export async function dailySummary(
       'Choose a department from the selected company.',
     );
 
+  const reschedules = await reschedulesAvailable(db);
   const [summary] = period
-    ? await db.query(historicalSummary, [
+    ? await db.query(historicalSummary(reschedules), [
         companyId,
         period.startDate,
         period.endDate,
         departmentId,
       ])
-    : await db.query(liveSummary(await taskDeletionAvailable(db)), [
-        companyId,
-        departmentId,
-      ]);
+    : await db.query(
+        liveSummary(await taskDeletionAvailable(db), reschedules),
+        [companyId, departmentId],
+      );
   return {
     ...summary,
     ...organization,

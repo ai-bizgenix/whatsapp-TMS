@@ -1,15 +1,22 @@
 .toolbar,
+.viewControls,
 .views {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 0.375rem;
 }
 
 .toolbar {
+  flex-wrap: wrap;
   padding: 0.375rem 0.75rem;
   border-bottom: 1px solid var(--line);
   background: var(--workspace-field-bg);
+}
+
+.viewControls {
+  flex: 1 0 auto;
+  justify-content: space-between;
+  max-inline-size: 100%;
 }
 
 .views button {
@@ -43,7 +50,8 @@
   gap: 0.5rem;
 }
 
-.desktopFilters {
+.desktopFilters,
+.filterInputs {
   display: contents;
 }
 
@@ -51,14 +59,15 @@
   grid-column: 1 / -1;
 }
 
-@container (width >= 60rem) {
-  .dailyUpdateControls {
-    grid-column: 4;
-    grid-row: 1;
-  }
-}
-
 @media (width < 48rem) {
+  .views {
+    gap: 0.125rem;
+  }
+
+  .views button {
+    padding-inline: 0.375rem;
+  }
+
   .desktopFilters {
     display: none;
   }
@@ -122,6 +131,7 @@
 
 .mobileFilters .filterFields {
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr));
+  flex-wrap: wrap;
 }
 
 @media (min-width: 64rem) {
@@ -157,6 +167,56 @@
     overflow: hidden;
     clip-path: inset(50%);
     white-space: nowrap;
+  }
+}
+
+.filterBar[data-dense='false'] .filterFields > * {
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+.filterBar[data-dense='false'] .filterFields > button {
+  white-space: nowrap;
+}
+
+.filterBar[data-dense='false'] .mobileFilters .filterFields {
+  display: flex;
+}
+
+.filterBar[data-dense='false'] .filterFields select {
+  field-sizing: content;
+  width: auto;
+  max-width: 100%;
+  justify-self: start;
+  text-overflow: ellipsis;
+}
+
+@media (min-width: 48rem) {
+  .filterBar[data-dense='false'] {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .filterBar[data-dense='false'] .filterInputs {
+    display: grid;
+    grid-template-columns: clamp(10rem, 22cqi, 15rem) minmax(0, 1fr);
+    align-items: end;
+    gap: inherit;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .filterBar[data-dense='false'] .filterFields {
+    display: grid;
+    grid-column: 2;
+    grid-row: 1;
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, max-content);
+  }
+
+  .dailyUpdateControls {
+    margin-inline-start: auto;
   }
 }
 
@@ -292,6 +352,11 @@
 .taskPeople { grid-area: people; min-width: 0; }
 .rowAction { grid-area: action; justify-self: end; }
 
+.rescheduleCalendar {
+  inline-size: 2.75rem;
+  block-size: 2.75rem;
+}
+
 .taskAssistanceAction {
   inline-size: 2.75rem;
   block-size: 2.75rem;
@@ -301,9 +366,9 @@
   align-items: start;
 }
 
-.forwardedBadge {
+.forwardedBadge,
+.reportBadge {
   display: inline-block;
-  margin-top: 0.25rem;
   padding: 0.125rem 0.375rem;
   border-radius: var(--radius-md);
   background: var(--workspace-accent-soft);
@@ -311,6 +376,10 @@
   font-size: var(--text-xs);
   font-weight: 650;
   line-height: 1rem;
+}
+
+.forwardedBadge {
+  margin-top: 0.25rem;
 }
 
 .taskForwardedStatus {
@@ -339,6 +408,24 @@
   align-items: start;
   justify-items: start;
   gap: 0.25rem 0.5rem;
+  margin-block-start: 0.25rem;
+}
+
+.reportMeta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.125rem 0.375rem;
+}
+
+.reportIdentity {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  max-inline-size: 100%;
+}
+
+h2 + .reportMeta {
   margin-block-start: 0.25rem;
 }
 
@@ -762,23 +849,26 @@
 
 .assignmentMode {
   display: flex;
+  width: fit-content;
+  padding: 2px;
   border: 1px solid var(--line);
-  border-radius: 0.5rem;
+  border-radius: 9999px;
   font-size: 0.875rem;
   font-weight: 500;
 }
 
 .assignmentMode label {
   position: relative;
+  border-radius: inherit;
 }
 
 .assignmentMode span {
   display: flex;
-  min-height: 2.75rem;
+  min-height: 1.875rem;
   cursor: pointer;
   align-items: center;
-  padding-inline: 0.625rem;
-  border-radius: 0.375rem;
+  padding-inline: 0.5rem;
+  border-radius: inherit;
   white-space: nowrap;
 }
 
@@ -811,12 +901,54 @@
 }
 
 @media (width < 40rem) {
+  .newAssignmentHeading {
+    display: grid;
+    grid-template-columns: max-content minmax(0, 1fr);
+  }
+
+  .newAssignmentHeading .assignmentModeHeading {
+    display: contents;
+  }
+
+  .newAssignmentHeading .assignmentMode span {
+    padding-inline: 0.3125rem;
+  }
+
+  .assignCompanyHeading .assignmentCompanyPicker {
+    display: flex;
+    flex: 0 0 100%;
+    justify-content: center;
+    min-width: 0;
+    max-width: 100%;
+    margin-inline-start: 0;
+  }
+
+  .assignCompanyHeading .assignmentCompanyPicker > div {
+    width: auto;
+  }
+
   .assignCompanyHeading .assignmentCompanyPicker svg {
     display: none;
   }
 
   .assignCompanyHeading .assignmentCompanyPicker :is(select, p) {
     padding-left: 0.75rem;
+  }
+
+  .assignCompanyHeading .assignmentCompanyPicker select {
+    display: block;
+    width: auto;
+    max-width: 100%;
+    field-sizing: content;
+    text-overflow: ellipsis;
+  }
+
+  .newAssignmentHeading .assignmentCompanyPicker {
+    justify-content: flex-end;
+  }
+
+  .newAssignmentHeading .assignmentCompanyPicker select {
+    padding-inline: 0.5rem 0.25rem;
   }
 }
 
@@ -963,6 +1095,32 @@
     min-inline-size: 12rem;
   }
 
+  .taskTitle:has(> .rescheduleCalendar) {
+    min-block-size: 2.75rem;
+    padding-inline-end: 3.125rem;
+  }
+
+  .taskTitle > .rescheduleCalendar {
+    position: absolute;
+    inset-inline-end: 0;
+    inset-block-start: 50%;
+    transform: translateY(-50%);
+  }
+
+  .reportIdentity {
+    padding-inline-end: 0.5rem;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-md);
+    background: var(--color-sky-100);
+    color: var(--color-sky-900);
+    font-weight: 600;
+  }
+
+  .reportIdentity .reportBadge {
+    border-radius: var(--radius-md) 0 0 var(--radius-md);
+    background: color-mix(in srgb, var(--workspace-primary) 12%, var(--workspace-accent-soft));
+  }
+
   .taskNumber {
     align-self: center;
     text-align: center;
@@ -1060,7 +1218,8 @@
   column-gap: 0.5rem;
 }
 
-.taskTitleWithForward > .taskForwardAction {
+.taskForwardActions {
+  display: grid;
   grid-column: 2;
   grid-row: 1 / 3;
   align-self: start;
@@ -1230,7 +1389,7 @@
     gap: 0;
   }
 
-  .taskRow[data-update-layout='true'] > .taskSerial > :is(button, a) {
+  .taskRow[data-update-layout='true'] > .taskSerial > :is(button, a):not(.rescheduleCalendar) {
     block-size: 2rem;
     min-block-size: 2rem;
     padding: 0;

@@ -1,5 +1,12 @@
 const INDIA_LOCALE = 'en-IN';
 export const INDIA_TIME_ZONE = 'Asia/Kolkata';
+const indiaCalendar = new Intl.DateTimeFormat('en-CA', {
+  year: 'numeric', month: '2-digit', day: '2-digit', timeZone: INDIA_TIME_ZONE,
+});
+
+export function indiaCalendarDate(instant = Date.now()) {
+  return indiaCalendar.format(instant);
+}
 const INDIA_UTC_OFFSET_MINUTES = 330;
 const PLAIN_DATE_TIME_PATTERN =
   /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/;

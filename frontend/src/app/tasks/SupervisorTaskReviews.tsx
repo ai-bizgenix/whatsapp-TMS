@@ -7,7 +7,7 @@ import { formatDateTimeInIndia } from '../lib/date';
 import { openTaskReviewPhoto, TaskReviewPhoto } from './TaskReviewPhoto';
 import { TaskUpdateNoteField, taskUpdatePhotoError } from './TaskQuickUpdate';
 import { hierarchyMessageLimit, type useTaskHierarchy } from './task-hierarchy';
-import { hierarchyRejectionRemarks, supervisorReviewRows } from './task-hierarchy-data';
+import { hierarchyRejectionRemarks, reviewEmployeeName, supervisorReviewRows } from './task-hierarchy-data';
 import type {
   HierarchyEvent,
   HierarchyReviewItem,
@@ -43,14 +43,15 @@ function ReviewEvidence({ item, priorRemark, reviews }: {
   const remarks = hierarchyRejectionRemarks(item.events);
   const isToday = item.localDate === reviews.localDate;
   const supervisorUpdate = item.events.findLast(({ type, message }) => type === 'SUPERVISOR_UPDATE' && message);
-  const photoLabel = `Open update photo from ${item.employeeName} in new tab`;
+  const name = reviewEmployeeName(item);
+  const photoLabel = `Open update photo from ${name} in new tab`;
   const photoIcon = <PhotoIcon aria-hidden="true" className="size-4" />;
 
   return (
     <li className={styles.rowReview} data-review-evidence={item.id}>
       <div className={`${styles.strip} ${styles.employeeUpdate}`} data-message="employee" data-stage={item.stage}>
         <p className={styles.employeeUpdateText}>
-          <strong>{item.employeeName}:</strong>{' '}{item.note ?? 'No update note.'}
+          <strong>{name}:</strong>{' '}{item.note ?? 'No update note.'}
         </p>
         <div className={styles.employeeUpdateMeta}>
           <span className={styles.updateBadge} data-update-age={isToday ? 'today' : 'old'}>{isToday ? 'Today' : 'Old'}</span>

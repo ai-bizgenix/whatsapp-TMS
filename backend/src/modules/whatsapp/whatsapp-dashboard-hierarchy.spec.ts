@@ -89,6 +89,7 @@ describe('bounded authorized Admin hierarchy and null hierarchy filters', () => 
         sql: 'SELECT * FROM fixture_tasks WHERE company_id=$1',
         parameters: [scope.companyId],
         dueDate: null,
+        reschedulesAvailable: false,
       }));
     service = new WhatsAppDashboardService(access, tasks);
   });

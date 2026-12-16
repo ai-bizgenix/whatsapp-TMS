@@ -1,5 +1,6 @@
 import type { EntityManager } from 'typeorm';
 import { CoreService, type Actor } from '../core/core.service';
+import * as rescheduleVisibility from '../task/task-reschedule-visibility';
 import { MetaWhatsappClient, type SendResult } from './meta-whatsapp.client';
 import { SupervisorAssignmentNotifications } from './supervisor-assignment-notifications.service';
 
@@ -49,6 +50,9 @@ describe('Supervisor assignment notifications', () => {
   let sendText: jest.SpyInstance;
 
   beforeEach(() => {
+    jest
+      .spyOn(rescheduleVisibility, 'reschedulesAvailable')
+      .mockResolvedValue(true);
     process.env = {
       ...environment,
       WHATSAPP_PHONE_NUMBER_ID: channel,
@@ -203,6 +207,11 @@ describe('Supervisor assignment notifications', () => {
       "msg.kind IN ('INBOUND_MESSAGE', 'INBOUND_ACTION') AND msg.content->>'purpose' = 'TASK_SHORTCUT_REJECTION'",
     );
     expect(statement).toContain("original.origin = 'WHATSAPP'");
+    expect(statement).toContain(
+      'COALESCE(a.rescheduled_due_at, t.due_at) AT TIME ZONE c.timezone',
+    );
+    expect(statement).toContain('hold_request.assignment_id = a.id');
+    expect(statement).not.toContain("n.content->>'dueDate'");
     expect(statement).toContain('original.origin_message_id = msg.id');
     expect(statement).toContain('original.created_by_user_id = u.id');
     expect(statement).toContain('msg.provider_channel_id = $3');

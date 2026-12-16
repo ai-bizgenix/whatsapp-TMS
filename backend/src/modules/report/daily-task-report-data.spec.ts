@@ -45,6 +45,76 @@ describe('daily task report input', () => {
 });
 
 describe('daily task report data', () => {
+  it('excuses a frozen roster at the report cutoff and retains earlier evidence', async () => {
+    const row = {
+      originals: [],
+      forwards: [],
+      frozenWork: 'ALL',
+      updates: [],
+    };
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce([{ reschedules: true }])
+      .mockResolvedValueOnce([
+        row,
+        {
+          ...row,
+          updates: [
+            {
+              personName: 'Maya',
+              note: 'Checked stock before requesting a new deadline.',
+            },
+          ],
+        },
+        { ...row, frozenWork: null },
+        { ...row, frozenWork: 'SOME' },
+      ]);
+    const report = await readDailyTaskReportData(
+      { query },
+      scope,
+      '2026-12-07',
+    );
+    expect(report.tasks.map(({ updateText }) => updateText)).toEqual([
+      'Frozen - no update required',
+      'Maya: Checked stock before requesting a new deadline.',
+      'No Update',
+      'No update for active assignments',
+    ]);
+    const statement = query.mock.calls[1][0];
+    expect(statement).toContain('hold_request.assignment_id = work.id');
+    expect(statement).toContain('work.assigned_at <= snapshot.as_of');
+    expect(statement).toContain('work.completed_at > snapshot.as_of');
+    expect(statement).toContain("day_end - interval '1 microsecond'");
+  });
+  it('ties delegated review evidence to the submitting collector and retains the temporary worker’s name and photo', async () => {
+    const query = jest
+      .fn()
+      .mockResolvedValueOnce([
+        {
+          hierarchyAvailable: true,
+          temporaryAvailable: true,
+          reportingAvailable: true,
+        },
+      ])
+      .mockResolvedValueOnce([]);
+    await readDailyTaskReportData({ query }, scope, '2026-12-07');
+    const [statement] = query.mock.calls[1];
+    expect(statement).toContain(
+      'submitted.hierarchy_item_id = i.id AND submitted.progress_update_id = i.progress_update_id',
+    );
+    expect(statement).toContain(
+      'submitted.submitted_by_user_id = i.employee_user_id',
+    );
+    expect(statement).toContain(
+      "e.name || ' for ' || p.employee_name || ' (Temporary)'",
+    );
+    expect(statement).toContain(
+      'submitted.progress_update_id = p.id AND submitted.supervisor_report_id IS NOT NULL',
+    );
+    expect(statement).toContain(
+      'SELECT task_id, temporary_employee_id, id, recorded_at, "personName", note, photo_update_id, photo_link',
+    );
+  });
   it('adds temporary assignments and Supervisor notes without merging the internal forwarding roster', async () => {
     const temporaryAssignments = [
       {

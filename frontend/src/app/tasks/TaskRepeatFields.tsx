@@ -1,3 +1,4 @@
+import { WorkspaceIcon } from '../../components/WorkspaceIcon';
 import type { MissingDatePolicy, RepeatFrequency, TaskRepeatDraft } from './task-repeat';
 
 const weekdays = [
@@ -61,19 +62,38 @@ export function TaskRepeatFields({ draft, disabled, minimumStartDate, onChange }
           <>
             <fieldset className="min-w-0 sm:col-span-2">
               <legend className="text-xs font-medium">Days of the month</legend>
-              <div className="mt-1 grid max-w-80 grid-cols-7 gap-1.5">
-                {monthDates.map((day) => (
-                  <button type="button" key={day} aria-pressed={draft.monthDays.includes(day)}
-                    className="aspect-square min-w-0 rounded-lg border border-[var(--line)] bg-[var(--workspace-field-bg)] text-sm aria-pressed:border-[var(--workspace-primary)] aria-pressed:bg-[var(--workspace-primary)] aria-pressed:font-bold aria-pressed:text-white"
-                    onClick={() => {
-                      const monthDays = toggleDay(draft.monthDays, day);
-                      const missingDatePolicy = monthDays.some((value) => value >= 29) ? draft.missingDatePolicy : '';
-                      onChange({ ...draft, monthDays, missingDatePolicy });
-                    }}>
-                    {day}
-                  </button>
-                ))}
-              </div>
+              <details className="group relative" onBlur={(event) => {
+                if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+              }} onKeyDown={(event) => {
+                if (event.key !== 'Escape' || !event.currentTarget.open) return;
+                event.preventDefault();
+                event.currentTarget.open = false;
+                event.currentTarget.querySelector('summary')?.focus();
+              }}>
+                <summary className={`${field} cursor-pointer list-none [&::-webkit-details-marker]:hidden`}
+                  aria-disabled={disabled || undefined} tabIndex={disabled ? -1 : 0}
+                  onClick={(event) => { if (disabled) event.preventDefault(); }}>
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="truncate">
+                      {draft.monthDays.length ? [...draft.monthDays].sort((first, second) => first - second).join(', ') : 'Choose days'}
+                    </span>
+                    <WorkspaceIcon name="chevron-down" className="size-4 shrink-0 group-open:rotate-180" />
+                  </span>
+                </summary>
+                <div className="workspace-popover absolute inset-x-0 top-full z-10 mt-1 max-h-56 overflow-y-auto overscroll-contain p-1">
+                  {monthDates.map((day) => (
+                    <label key={day} className="flex min-h-11 cursor-pointer items-center gap-2 rounded-lg px-3 text-sm hover:bg-[var(--workspace-hover)]">
+                      <input type="checkbox" className="size-4 shrink-0 accent-[var(--workspace-primary)]"
+                        checked={draft.monthDays.includes(day)} onChange={() => {
+                          const monthDays = toggleDay(draft.monthDays, day);
+                          const missingDatePolicy = monthDays.some((value) => value >= 29) ? draft.missingDatePolicy : '';
+                          onChange({ ...draft, monthDays, missingDatePolicy });
+                        }} />
+                      {day}
+                    </label>
+                  ))}
+                </div>
+              </details>
             </fieldset>
             {draft.monthDays.some((day) => day >= 29) ? (
               <label className={label}>
@@ -106,9 +126,6 @@ export function TaskRepeatFields({ draft, disabled, minimumStartDate, onChange }
           </label>
         ) : null}
       </div>
-      <p className="text-xs text-[var(--muted)]">
-        Assignments are scheduled for midnight India time. Enter 0 for a same-day deadline. A deadline without a time falls at the end of that day.
-      </p>
     </fieldset>
   );
 }

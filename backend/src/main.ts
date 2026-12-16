@@ -19,9 +19,12 @@ async function bootstrap() {
   if (!isIsolatedTest()) {
     const { TaskRecurrenceScheduler } =
       await import('./modules/task/task-recurrence-scheduler');
+    const { TaskRescheduleScheduler } =
+      await import('./modules/task/task-reschedule-scheduler');
     app.enableShutdownHooks();
     try {
       await app.get(TaskRecurrenceScheduler).start();
+      await app.get(TaskRescheduleScheduler).start();
     } catch (error) {
       await app.close();
       throw error;

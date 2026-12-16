@@ -72,6 +72,8 @@ function fixture({
     ],
   ]);
   const query = jest.fn(async (sql: string, values: unknown[] = []) => {
+    if (sql.startsWith("SELECT to_regclass('public.task_reschedule_requests')"))
+      return [{ reschedules: true }];
     if (meta && sql.includes('public.whatsapp_messages')) {
       const employeeIntent = sql.includes("'employee-assignment:'");
       if (employeeIntent || sql.includes("'supervisor-assignment:'")) {

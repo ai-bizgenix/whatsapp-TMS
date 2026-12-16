@@ -4,6 +4,11 @@ import type { EntityManager } from 'typeorm';
 import { type Actor, CoreService, type WorkScope } from '../core/core.service';
 import { employeeInCompanyDepartment } from '../core/supervisor-scope';
 import {
+  effectiveAssignmentDue,
+  reschedulesAvailable,
+  unfrozenAssignment,
+} from '../task/task-reschedule-visibility';
+import {
   employeeAssignmentText,
   getEmployeeAssignmentTemplate,
 } from './employee-assignment-template';
@@ -75,6 +80,7 @@ export class EmployeeAssignmentNotifications {
     assignedBy = actor.display_name,
   ): Promise<string[]> {
     if (actor.role === 'EMPLOYEE' || !assignmentIds.length) return [];
+    const reschedules = await reschedulesAvailable(manager);
     const channel = configuredChannel();
     const delivery = settings(channel);
     const intents: {
@@ -84,11 +90,12 @@ export class EmployeeAssignmentNotifications {
       `WITH assignments AS (
            SELECT a.company_id, a.id AS assignment_id, t.id AS task_id, e.id AS employee_id,
              e.whatsapp_number AS peer_number, t.title,
-             to_char(t.due_at AT TIME ZONE c.timezone, 'DD-MM-YYYY') AS due_date,
+             to_char(${reschedules ? effectiveAssignmentDue('a', 't') : 't.due_at'} AT TIME ZONE c.timezone, 'DD-MM-YYYY') AS due_date,
              (${activeRecipient}) AS recipient_eligible
            ${employeeAssignment}
            WHERE a.company_id = $1 AND a.id = ANY($2::uuid[]) AND a.assigned_by_user_id = $3
              AND a.unassigned_at IS NULL AND a.status <> 'COMPLETED' AND t.status <> 'COMPLETED'
+             ${reschedules ? `AND ${unfrozenAssignment('a')}` : ''}
              AND (m.role = 'EMPLOYEE' OR m.role IS NULL)
          ), inserted AS (
            INSERT INTO public.whatsapp_messages (
@@ -219,12 +226,15 @@ export class EmployeeAssignmentNotifications {
     intentId: string,
     leaseToken: string,
   ) {
+    const reschedules = await reschedulesAvailable(manager);
     const [queued]: QueuedNotification[] = await manager.query(
       `SELECT n.state, n.lease_until <= clock_timestamp() AS "leaseExpired",
          n.provider_channel_id AS "storedChannel", n.peer_number AS "peerNumber",
          e.name AS "employeeName", t.department_id AS "departmentId",
-         n.content->>'title' AS title, n.content->>'assignedBy' AS "assignedBy", n.content->>'dueDate' AS "dueDate",
+         n.content->>'title' AS title, n.content->>'assignedBy' AS "assignedBy",
+         to_char(${reschedules ? effectiveAssignmentDue('a', 't') : 't.due_at'} AT TIME ZONE c.timezone, 'DD-MM-YYYY') AS "dueDate",
          (a.unassigned_at IS NULL AND a.status <> 'COMPLETED' AND t.status <> 'COMPLETED'
+           ${reschedules ? `AND ${unfrozenAssignment('a')}` : ''}
            AND e.whatsapp_number = n.peer_number AND ${activeRecipient}) AS "recipientEligible"
        ${employeeAssignment}
        JOIN public.whatsapp_messages n ON n.company_id = a.company_id AND n.assignment_id = a.id

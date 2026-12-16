@@ -20,6 +20,7 @@ import {
   type ProgressPhoto,
 } from './task-progress-photo';
 import { requireTaskBody, taskText } from './task-validation';
+import { unfrozenAssignment } from './task-reschedule-visibility';
 import {
   employeeReworkEvent,
   employeeTaskDepartmentAccess,
@@ -27,7 +28,13 @@ import {
   temporaryForwardingHistoryFrom,
 } from './task-visibility';
 
-type Context = { manager: EntityManager; actor: Actor; scope: WorkScope };
+type Context = {
+  manager: EntityManager;
+  actor: Actor;
+  scope: WorkScope;
+  reportingAvailable?: boolean;
+  reschedulesAvailable?: boolean;
+};
 type Target = { itemId: string; revision: number };
 type Rejection = Target & { remark: string };
 type ReviewStage =
@@ -46,6 +53,8 @@ type ReviewItem = {
   employeeId: string;
   employeeUserId: string;
   employeeName: string;
+  temporaryEmployeeId?: string | null;
+  temporaryEmployeeName?: string | null;
   localDate: string;
   progressUpdateId: string;
   note: string;
@@ -106,6 +115,7 @@ type FollowUpAssignment = {
   assignmentId: string;
   retained: boolean;
   forwardedAssignmentIds: string[];
+  itemId: string | null;
 };
 
 type SubmittedSupervisorUpdate = {
@@ -116,6 +126,11 @@ type SubmittedSupervisorUpdate = {
   submittedAt: Date;
   localDate: string;
   reportId: string;
+  progressUpdateId?: string | null;
+  temporaryEmployeeId?: string | null;
+  temporaryEmployeeName?: string | null;
+  hasPhoto?: boolean;
+  progressKind?: 'PROGRESS' | 'COMPLETED' | 'INCOMPLETE';
 };
 
 type Reviewed = {
@@ -160,6 +175,29 @@ export async function hierarchyAvailable(manager: EntityManager) {
   );
   return schema?.hierarchyAvailable === true;
 }
+
+async function temporaryReportingAvailable(context: Context) {
+  if (context.reportingAvailable !== undefined)
+    return context.reportingAvailable;
+  const [schema]: { reporting: boolean; reschedules: boolean }[] =
+    await context.manager.query(
+      `SELECT to_regclass('public.temporary_reporting_submissions') IS NOT NULL AS reporting,
+       to_regclass('public.task_reschedule_requests') IS NOT NULL AS reschedules`,
+    );
+  context.reschedulesAvailable = schema?.reschedules === true;
+  context.reportingAvailable = schema?.reporting === true;
+  return context.reportingAvailable;
+}
+
+// Both the submitting employee and the original reviewers are frozen on this exact piece of evidence.
+const delegatedReviewJoins = `LEFT JOIN public.temporary_reporting_submissions submission
+  ON submission.company_id = i.company_id AND submission.task_id = i.task_id
+    AND submission.assignment_id = i.assignment_id AND submission.progress_update_id = i.progress_update_id
+    AND submission.hierarchy_item_id = i.id AND submission.submitted_by_user_id = i.employee_user_id
+  LEFT JOIN public.temporary_reporting_responsibilities responsibility
+    ON responsibility.company_id = submission.company_id AND responsibility.task_id = submission.task_id
+    AND responsibility.assignment_id = submission.assignment_id
+    AND responsibility.supervisor_user_id = i.supervisor_user_id AND responsibility.admin_user_id = i.admin_user_id`;
 
 export async function supervisorUpdatePhotoAvailable(manager: EntityManager) {
   const [schema]: { photoAvailable: boolean }[] = await manager.query(
@@ -229,7 +267,7 @@ async function currentDate(manager: EntityManager) {
 }
 
 export async function readHierarchyItems(
-  { manager, actor, scope }: Context,
+  context: Context,
   itemIds?: string[],
   date?: string,
   {
@@ -244,6 +282,11 @@ export async function readHierarchyItems(
     excludeDeleted?: boolean;
   } = {},
 ): Promise<ReviewItem[]> {
+  const { manager, actor, scope } = context;
+  const reporting = await temporaryReportingAvailable(context);
+  const participant = reporting
+    ? 'COALESCE(a.employee_id, responsibility.collector_employee_id)'
+    : 'a.employee_id';
   const directAdmin = `(i.admin_user_id IS NOT NULL AND i.admin_user_id = a.assigned_by_user_id
     AND i.supervisor_user_id IS NULL AND i.supervisor_report_id IS NULL)`;
   const photoLink =
@@ -265,10 +308,16 @@ export async function readHierarchyItems(
         )${photoAvailable ? ", 'hasPhoto', h.photo_mime IS NOT NULL" : ''}
       ) ELSE '{}'::jsonb END`
     : eventJson;
-  return manager.query(
+  const rows: ReviewItem[] = await manager.query(
     `SELECT i.id, i.task_id AS "taskId", t.title, i.assignment_id AS "assignmentId",
-       a.employee_id AS "employeeId", i.employee_user_id AS "employeeUserId",
-       COALESCE(p.employee_name, e.name) AS "employeeName",
+       e.id AS "employeeId", i.employee_user_id AS "employeeUserId",
+       ${
+         reporting
+           ? `a.temporary_employee_id AS "temporaryEmployeeId",
+         CASE WHEN a.temporary_employee_id IS NOT NULL THEN p.employee_name END AS "temporaryEmployeeName",
+         CASE WHEN a.temporary_employee_id IS NOT NULL THEN e.name ELSE COALESCE(p.employee_name, e.name) END`
+           : 'COALESCE(p.employee_name, e.name)'
+       } AS "employeeName",
        to_char(i.local_date, 'YYYY-MM-DD') AS "localDate",
        i.progress_update_id AS "progressUpdateId", p.note,
        (p.photo_drive_file_id IS NOT NULL OR p.photo_bytes IS NOT NULL) AS "hasPhoto",
@@ -281,7 +330,8 @@ export async function readHierarchyItems(
      FROM public.task_hierarchy_items i
      JOIN public.tasks t ON t.company_id = i.company_id AND t.id = i.task_id
      JOIN public.task_assignments a ON a.company_id = i.company_id AND a.id = i.assignment_id
-     JOIN public.employees e ON e.company_id = a.company_id AND e.id = a.employee_id
+     ${reporting ? delegatedReviewJoins : ''}
+     JOIN public.employees e ON e.company_id = a.company_id AND e.id = ${participant}
      JOIN public.task_progress_updates p ON p.company_id = i.company_id AND p.id = i.progress_update_id
      LEFT JOIN LATERAL (
        SELECT jsonb_agg(${itemEventJson} ORDER BY h.occurred_at, h.item_revision NULLS FIRST, h.id) AS events
@@ -293,7 +343,7 @@ export async function readHierarchyItems(
         ${excludeDeleted ? "AND to_jsonb(t)->>'deleted_at' IS NULL" : ''}
        AND ($7::date IS NULL OR i.local_date = $7)
        AND CASE $4
-         WHEN 'EMPLOYEE' THEN i.employee_user_id = $3 AND a.employee_id = $2
+         WHEN 'EMPLOYEE' THEN i.employee_user_id = $3 AND e.id = $2
            AND a.unassigned_at IS NULL AND ${employeeTaskDepartmentAccess('t', '$2')}
          WHEN 'SUPERVISOR' THEN i.stage <> 'WAITING' AND ($8::boolean OR i.stage <> 'SUPERSEDED')
            AND NOT ${directAdmin}
@@ -319,6 +369,11 @@ export async function readHierarchyItems(
       date ?? null,
       includeSuperseded,
     ],
+  );
+  return rows.map(({ temporaryEmployeeId, temporaryEmployeeName, ...item }) =>
+    temporaryEmployeeId
+      ? { ...item, temporaryEmployeeId, temporaryEmployeeName }
+      : item,
   );
 }
 
@@ -380,24 +435,29 @@ async function readRetainedTasks(
 }
 
 async function readFollowUpAssignments(
-  { manager, actor, scope }: Context,
+  context: Context,
   reportId: string,
   assignmentIds?: string[],
 ): Promise<FollowUpAssignment[]> {
+  const { manager, actor, scope } = context;
   const [schema]: { temporaryAvailable: boolean }[] = await manager.query(
     `SELECT to_regclass('public.temporary_employees') IS NOT NULL AS "temporaryAvailable"`,
   );
+  const reporting = await temporaryReportingAvailable(context);
+  const actionableRecipient = context.reschedulesAvailable
+    ? `AND ${unfrozenAssignment('recipient')}`
+    : '';
   const temporaryHandoff = schema?.temporaryAvailable
     ? `OR EXISTS (
        SELECT 1 ${temporaryForwardingHistoryFrom('a.company_id', 'a.task_id')}
-         AND source.id = a.id AND recipient.unassigned_at IS NULL
+         AND source.id = a.id AND recipient.unassigned_at IS NULL ${actionableRecipient}
      )`
     : '';
   // Compare against the original submission and account for later submissions by exact
   // assignment. A task that commits while a follow-up is submitted stays eligible.
   return manager.query(
     `SELECT a.task_id AS "taskId", a.id AS "assignmentId", a.unassigned_at IS NULL AS retained,
-       COALESCE(forwarded.ids, ARRAY[]::uuid[]) AS "forwardedAssignmentIds"
+       COALESCE(forwarded.ids, ARRAY[]::uuid[]) AS "forwardedAssignmentIds", NULL::uuid AS "itemId"
      FROM public.supervisor_task_reports r
      JOIN public.task_assignments a ON a.company_id = r.company_id AND a.employee_id = $2
      JOIN public.tasks t ON t.company_id = a.company_id AND t.id = a.task_id
@@ -405,7 +465,7 @@ async function readFollowUpAssignments(
        AND issuer.user_id = a.assigned_by_user_id AND issuer.role = 'ADMIN'
      LEFT JOIN LATERAL (
        SELECT array_agg(DISTINCT recipient.id) AS ids ${forwardingHistoryFrom('a.company_id', 'a.task_id')}
-         AND source.id = a.id AND recipient.unassigned_at IS NULL
+         AND source.id = a.id AND recipient.unassigned_at IS NULL ${actionableRecipient}
      ) forwarded ON true
      WHERE r.company_id = $1 AND r.id = $4 AND r.supervisor_user_id = $3
        AND a.assigned_at > r.submitted_at
@@ -418,7 +478,29 @@ async function readFollowUpAssignments(
          WHERE h.company_id = a.company_id AND h.task_id = a.task_id AND h.assignment_id = a.id
            AND h.supervisor_report_id = r.id AND h.event_type = 'SUPERVISOR_REPORT_SUBMITTED' AND h.item_id IS NULL
        )
-     ORDER BY a.task_id, a.id`,
+     ${
+       reporting
+         ? `UNION ALL
+       SELECT i.task_id, i.assignment_id, false, ARRAY[]::uuid[], i.id
+       FROM public.supervisor_task_reports r
+       JOIN public.temporary_reporting_submissions submitted ON submitted.company_id = r.company_id
+         AND submitted.submitted_at > r.submitted_at
+       JOIN public.task_hierarchy_items i ON i.company_id = submitted.company_id AND i.id = submitted.hierarchy_item_id
+         AND i.assignment_id = submitted.assignment_id AND i.progress_update_id = submitted.progress_update_id
+       JOIN public.task_assignments a ON a.company_id = i.company_id AND a.id = i.assignment_id AND a.unassigned_at IS NULL
+       JOIN public.tasks t ON t.company_id = i.company_id AND t.id = i.task_id
+       WHERE r.company_id = $1 AND r.id = $4 AND r.supervisor_user_id = $3
+         AND i.supervisor_user_id = $3 AND i.local_date = r.local_date
+         AND i.stage IN ('SUPERVISOR_REVIEW','EMPLOYEE_REWORK')
+         AND ($6::uuid[] IS NULL OR a.id = ANY($6))
+         AND to_jsonb(t)->>'deleted_at' IS NULL AND (${supervisorPlacement('$5', '$2')})
+         AND NOT EXISTS (
+           SELECT 1 FROM public.task_hierarchy_events h WHERE h.company_id = i.company_id AND h.item_id = i.id
+             AND h.supervisor_report_id = r.id AND h.event_type = 'SUPERVISOR_REPORT_SUBMITTED'
+         )`
+         : ''
+     }
+     ORDER BY "taskId", "assignmentId"`,
     [
       scope.companyId,
       scope.employeeId,
@@ -436,10 +518,70 @@ function retainedFollowUpIds(assignments: FollowUpAssignment[]) {
     .map(({ assignmentId }) => assignmentId);
 }
 
+type SelfEvidence = {
+  taskId: string;
+  assignmentId: string;
+  progressUpdateId: string;
+  note: string | null;
+};
+
+async function readSelfEvidence(
+  context: Context,
+  date: string,
+  assignmentIds?: string[],
+): Promise<SelfEvidence[]> {
+  if (
+    assignmentIds?.length === 0 ||
+    !(await temporaryReportingAvailable(context))
+  )
+    return [];
+  const { manager, actor, scope } = context;
+  return manager.query(
+    `SELECT a.task_id AS "taskId", a.id AS "assignmentId", progress.id AS "progressUpdateId", progress.note
+     FROM public.temporary_reporting_responsibilities responsibility
+     JOIN public.task_assignments a ON a.company_id = responsibility.company_id AND a.task_id = responsibility.task_id
+       AND a.id = responsibility.assignment_id AND a.assigned_by_user_id = responsibility.supervisor_user_id
+       AND a.temporary_employee_id IS NOT NULL AND a.unassigned_at IS NULL
+     JOIN public.tasks t ON t.company_id = a.company_id AND t.id = a.task_id
+     JOIN public.temporary_employees worker ON worker.company_id = a.company_id AND worker.id = a.temporary_employee_id
+       AND worker.department_id = t.department_id
+     JOIN LATERAL (
+       SELECT p.id, p.note FROM public.task_progress_updates p
+       WHERE p.company_id = a.company_id AND p.assignment_id = a.id AND p.recorded_by_user_id = $2
+         AND p.source = 'WEB' AND p.kind IN ('PROGRESS', 'COMPLETED', 'INCOMPLETE')
+         AND p.recorded_at >= responsibility.changed_at
+         AND (p.recorded_at >= $3::date::timestamp AT TIME ZONE 'Asia/Kolkata'
+           OR (a.status = 'COMPLETED' AND p.kind = 'COMPLETED' AND p.recorded_at <= a.completed_at))
+         AND p.recorded_at < ($3::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'
+       ORDER BY p.recorded_at DESC, p.id DESC LIMIT 1
+     ) progress ON true
+     WHERE responsibility.company_id = $1 AND responsibility.supervisor_user_id = $2
+       ${context.reschedulesAvailable ? `AND ${unfrozenAssignment('a')}` : ''}
+       AND responsibility.collector_employee_id IS NULL AND to_jsonb(t)->>'deleted_at' IS NULL
+       AND t.department_id = ANY($4::uuid[]) AND ($5::uuid[] IS NULL OR a.id = ANY($5))
+       AND NOT EXISTS (
+         SELECT 1 FROM public.temporary_reporting_submissions submitted
+         JOIN public.supervisor_task_reports r ON r.company_id = submitted.company_id AND r.id = submitted.supervisor_report_id
+         WHERE submitted.company_id = a.company_id AND submitted.assignment_id = a.id
+           AND (submitted.progress_update_id = progress.id OR r.local_date = $3::date)
+       )
+     ORDER BY a.task_id, a.id`,
+    [
+      scope.companyId,
+      actor.id,
+      date,
+      scope.supervisorDepartmentIds ?? [],
+      assignmentIds ?? null,
+    ],
+  );
+}
+
 async function readReport(
-  { manager, actor, scope }: Context,
+  context: Context,
   date: string,
 ): Promise<SupervisorReport | null> {
+  const { manager, actor, scope } = context;
+  const reporting = await temporaryReportingAvailable(context);
   const [report]: (Omit<SupervisorReport, 'latestSubmittedAt'> & {
     latestSubmittedAt: Date | null;
   })[] = await manager.query(
@@ -461,7 +603,9 @@ async function readReport(
              SELECT 1 FROM public.task_hierarchy_items i
              JOIN public.task_progress_updates p ON p.company_id = i.company_id AND p.id = i.progress_update_id
              JOIN public.task_assignments a ON a.company_id = i.company_id AND a.id = i.assignment_id
-             JOIN public.employees e ON e.company_id = a.company_id AND e.id = a.employee_id
+             ${reporting ? delegatedReviewJoins : ''}
+             JOIN public.employees e ON e.company_id = a.company_id AND
+               e.id = ${reporting ? 'COALESCE(a.employee_id, responsibility.collector_employee_id)' : 'a.employee_id'}
              WHERE i.company_id = h.company_id AND i.id = h.item_id
                AND CASE WHEN p.department_id IS NOT NULL THEN p.department_id = ANY($4::uuid[])
                  ELSE ${supervisedEmployee('e', '$4')} END
@@ -482,14 +626,18 @@ async function readReport(
 }
 
 async function readSubmittedSupervisorUpdates(
-  { manager, actor, scope }: Context,
+  context: Context,
   date: string | null,
 ): Promise<SubmittedSupervisorUpdate[]> {
-  return manager.query(
+  const { manager, actor, scope } = context;
+  const reporting = await temporaryReportingAvailable(context);
+  const rows: (SubmittedSupervisorUpdate & {
+    evidence?: Partial<SubmittedSupervisorUpdate>;
+  })[] = await manager.query(
     `SELECT h.id, h.task_id AS "taskId", h.assignment_id AS "assignmentId",
        h.message, CASE WHEN a.assigned_at > r.submitted_at THEN h.occurred_at ELSE r.submitted_at END AS "submittedAt",
        to_char(r.local_date, 'YYYY-MM-DD') AS "localDate",
-       r.id AS "reportId"
+       r.id AS "reportId", NULL::jsonb AS evidence
      FROM public.task_hierarchy_events h
      JOIN public.supervisor_task_reports r ON r.company_id = h.company_id AND r.id = h.supervisor_report_id
        AND r.supervisor_user_id = h.actor_user_id
@@ -500,9 +648,30 @@ async function readSubmittedSupervisorUpdates(
        AND to_jsonb(t)->>'deleted_at' IS NULL
        AND h.event_type = 'SUPERVISOR_REPORT_SUBMITTED' AND h.actor_role = 'SUPERVISOR'
        AND h.item_id IS NULL AND h.message IS NOT NULL
-     ORDER BY "submittedAt" DESC, h.id`,
+     ${
+       reporting
+         ? `UNION ALL
+       SELECT p.id, a.task_id, a.id, p.note, submission.submitted_at,
+         to_char(r.local_date, 'YYYY-MM-DD'), r.id, jsonb_build_object(
+           'progressUpdateId', p.id, 'progressKind', p.kind,
+           'temporaryEmployeeId', a.temporary_employee_id, 'temporaryEmployeeName', p.employee_name,
+           'hasPhoto', p.photo_drive_file_id IS NOT NULL OR p.photo_bytes IS NOT NULL)
+       FROM public.temporary_reporting_submissions submission
+       JOIN public.temporary_reporting_responsibilities responsibility ON responsibility.company_id = submission.company_id
+         AND responsibility.assignment_id = submission.assignment_id AND responsibility.supervisor_user_id = submission.submitted_by_user_id
+       JOIN public.supervisor_task_reports r ON r.company_id = submission.company_id AND r.id = submission.supervisor_report_id
+         AND r.supervisor_user_id = submission.submitted_by_user_id
+       JOIN public.task_assignments a ON a.company_id = submission.company_id AND a.task_id = submission.task_id AND a.id = submission.assignment_id
+       JOIN public.tasks t ON t.company_id = a.company_id AND t.id = a.task_id
+       JOIN public.task_progress_updates p ON p.company_id = a.company_id AND p.assignment_id = a.id AND p.id = submission.progress_update_id
+       WHERE submission.company_id = $1 AND responsibility.admin_user_id = $2 AND ($3::date IS NULL OR r.local_date = $3)
+         AND to_jsonb(t)->>'deleted_at' IS NULL`
+         : ''
+     }
+     ORDER BY "submittedAt" DESC, id`,
     [scope.companyId, actor.id, date],
   );
+  return rows.map(({ evidence, ...update }) => ({ ...update, ...evidence }));
 }
 
 export async function readHierarchy(context: Context, requestedDate: unknown) {
@@ -526,6 +695,10 @@ export async function readHierarchy(context: Context, requestedDate: unknown) {
     report && (!date || date === today)
       ? await readFollowUpAssignments(context, report.id)
       : [];
+  const pendingSelf =
+    report && (!date || date === today)
+      ? await readSelfEvidence(context, today)
+      : [];
   const retainedTasks = supervisor
     ? await readRetainedTasks(context, date ?? today, {
         includeProgressToday: !date || date === today,
@@ -543,7 +716,9 @@ export async function readHierarchy(context: Context, requestedDate: unknown) {
     items,
     retainedTasks,
     report,
-    ...(followUp.length ? { reportFollowUpPending: true } : {}),
+    ...(followUp.length || pendingSelf.length
+      ? { reportFollowUpPending: true }
+      : {}),
   };
 }
 
@@ -995,7 +1170,9 @@ export async function submitHierarchyReport(context: Context, input: unknown) {
         previous && date === today
           ? await readFollowUpAssignments(context, previous.id)
           : [];
-      if (previous && !initialFollowUp.length)
+      const initialSelf =
+        date === today ? await readSelfEvidence(context, date) : [];
+      if (previous && !initialFollowUp.length && !initialSelf.length)
         return replayReport(context, previous);
       if (date !== today)
         throw new ConflictException(
@@ -1013,9 +1190,13 @@ export async function submitHierarchyReport(context: Context, input: unknown) {
         : await readRetainedTasks(context, date);
       await lockTasks(
         context,
-        [...initial, ...initialRetained, ...rejected, ...initialFollowUp].map(
-          ({ taskId }) => taskId,
-        ),
+        [
+          ...initial,
+          ...initialRetained,
+          ...rejected,
+          ...initialFollowUp,
+          ...initialSelf,
+        ].map(({ taskId }) => taskId),
       );
       if ((await currentDate(manager)) !== date)
         throw new ConflictException(
@@ -1028,7 +1209,13 @@ export async function submitHierarchyReport(context: Context, input: unknown) {
             initialFollowUp.map(({ assignmentId }) => assignmentId),
           )
         : [];
-      if (previous && !followUp.length) return replayReport(context, previous);
+      const self = await readSelfEvidence(
+        context,
+        date,
+        initialSelf.map(({ assignmentId }) => assignmentId),
+      );
+      if (previous && !followUp.length && !self.length)
+        return replayReport(context, previous);
       const followUpIds = retainedFollowUpIds(followUp);
       const locked = new Set(
         initialRetained.map(({ assignmentId }) => assignmentId),
@@ -1061,10 +1248,19 @@ export async function submitHierarchyReport(context: Context, input: unknown) {
           ({ forwardedAssignmentIds }) => forwardedAssignmentIds,
         ),
       );
+      const delegated = new Set(
+        followUp.flatMap(({ itemId }) => (itemId ? [itemId] : [])),
+      );
       const reviewed = previous
         ? (
-            await readHierarchyItems(context, forwarded.size ? undefined : [])
-          ).filter(({ assignmentId }) => forwarded.has(assignmentId))
+            await readHierarchyItems(
+              context,
+              forwarded.size ? undefined : [...delegated],
+            )
+          ).filter(
+            ({ assignmentId, id }) =>
+              forwarded.has(assignmentId) || delegated.has(id),
+          )
         : await readHierarchyItems(
             context,
             initial.map(({ id }) => id),
@@ -1093,6 +1289,28 @@ export async function submitHierarchyReport(context: Context, input: unknown) {
         reportId: report.id,
         localDate: date,
       });
+      for (const evidence of self) {
+        await manager.query(
+          `INSERT INTO public.temporary_reporting_submissions
+             (company_id, task_id, assignment_id, progress_update_id, submitted_by_user_id, supervisor_report_id)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [
+            scope.companyId,
+            evidence.taskId,
+            evidence.assignmentId,
+            evidence.progressUpdateId,
+            actor.id,
+            report.id,
+          ],
+        );
+        await appendEvent(context, 'SUPERVISOR_REPORT_SUBMITTED', {
+          taskId: evidence.taskId,
+          assignmentId: evidence.assignmentId,
+          reportId: report.id,
+          localDate: date,
+          message: evidence.note ?? undefined,
+        });
+      }
       for (const item of items) {
         const revision = await setStage(
           context,
@@ -1116,7 +1334,9 @@ export async function submitHierarchyReport(context: Context, input: unknown) {
           localDate: date,
         });
       }
-      for (const task of followUp.filter(({ retained }) => !retained)) {
+      for (const task of followUp.filter(
+        ({ retained, itemId }) => !retained && !itemId,
+      )) {
         await appendEvent(context, 'SUPERVISOR_REPORT_SUBMITTED', {
           taskId: task.taskId,
           assignmentId: task.assignmentId,

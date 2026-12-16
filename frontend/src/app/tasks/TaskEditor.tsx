@@ -63,6 +63,25 @@ function TaskImportanceField({ checked, onChange, disabled, compact = false }: {
   );
 }
 
+function OptionalDescription({ value, onChange, initiallyOpen, placeholder, rows }: {
+  value: string;
+  onChange: (value: string) => void;
+  initiallyOpen?: boolean;
+  placeholder?: string;
+  rows?: number;
+}) {
+  return (
+    <details open={initiallyOpen}>
+      <summary className="w-fit cursor-pointer py-1 text-sm font-medium">
+        Description <span className="font-normal text-[var(--muted)]">(optional)</span>
+      </summary>
+      <textarea aria-label="Description" maxLength={10000} rows={rows} placeholder={placeholder}
+        className={rows ? `${field} resize-none` : field}
+        value={value} onChange={(event) => onChange(event.currentTarget.value)} />
+    </details>
+  );
+}
+
 function dateInput(value: string | null) {
   return value
     ? new Intl.DateTimeFormat('en-CA', {
@@ -137,6 +156,7 @@ function ScopedTaskEditor({ taskId, mode, companyId, viewer, listHref, initialRe
   const admin = viewer?.roles[0] === 'ADMIN';
   const adminCreating = admin && creating;
   const editingRepeat = Boolean(repeatSchedule);
+  const adminNewAssignment = adminCreating && !editingRepeat;
   const organization = useOrganization(companyId, true);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [employees, setEmployees] = useState<Employee[]>([]);
@@ -559,6 +579,7 @@ function ScopedTaskEditor({ taskId, mode, companyId, viewer, listHref, initialRe
     ? listHref + (listHref.includes('?') ? '&' : '?') + 'view=done'
     : listHref;
   const backLabel = tasksHref === '/tasks/repeat' ? 'Back to Repeat Tasks' : 'Back to Tasks';
+  const backRowDisplay = adminNewAssignment ? 'hidden sm:flex' : supervisorAssigning && !loading ? 'hidden lg:flex' : 'flex';
   const backToTasks = (
     <Link className="overview-text-action workspace-compact-action" href={tasksHref} title={backLabel}>
       <ArrowLeftIcon aria-hidden="true" className="size-4" />
@@ -667,9 +688,32 @@ function ScopedTaskEditor({ taskId, mode, companyId, viewer, listHref, initialRe
       shopId={effectiveShopId} label={adminCreating ? 'Task department' : undefined}
       onDepartment={changeDepartment} />
   );
+  const shopField = !adminCreating && !supervisorAssigning && selectedDepartment?.shopId ? (
+    <div className="text-sm [overflow-wrap:anywhere]">
+      <p className="font-medium">Shop for this department</p>
+      <p>{selectedDepartment.shopName}</p>
+      {task && departmentId === task.departmentId && task.shopId !== selectedDepartment.shopId ? (
+        <p className="text-[var(--muted)]">This task keeps its saved shop attribution when you edit other fields.</p>
+      ) : null}
+    </div>
+  ) : canChooseShop ? (
+    <label className="block min-w-0 text-sm font-medium">
+      Shop
+      <select className={field} value={selectorValue} disabled={saving}
+        onChange={(event) => changeShop(event.target.value)}>
+        {!task ? <option value="" disabled>Choose a shop (optional)</option> : null}
+        <option value={noShop}>No shop</option>
+        {savedShopUnavailable ? <option value={task?.shopId ?? ''} disabled>Saved shop details unavailable</option> : null}
+        {shopChoiceUnavailable && shopChoice && shopChoice !== task?.shopId ? (
+          <option value={shopChoice} disabled>Selected shop unavailable</option>
+        ) : null}
+        {shops.map((shop) => <option key={shop.id} value={shop.id}>{shopLabel(shop)}</option>)}
+      </select>
+    </label>
+  ) : null;
   const titleField = (
     <input
-      id={repeating ? titleId : undefined}
+      id={creating ? titleId : undefined}
       required
       maxLength={255}
       className={field}
@@ -679,7 +723,7 @@ function ScopedTaskEditor({ taskId, mode, companyId, viewer, listHref, initialRe
     />
   );
   const importanceField = (
-    <TaskImportanceField checked={form.isImportant} disabled={saving} compact={repeating}
+    <TaskImportanceField checked={form.isImportant} disabled={saving} compact={creating}
       onChange={(isImportant) => setForm((current) => ({ ...current, isImportant }))} />
   );
   const submitLabel = editingRepeat ? 'Save changes' : repeating ? 'Schedule repeat task' : creating ? 'Assign task' : 'Save changes';
@@ -713,7 +757,7 @@ function ScopedTaskEditor({ taskId, mode, companyId, viewer, listHref, initialRe
           onMenuOpen={() => setSidebarOpen(true)}
         />
         <div className={`workspace-content ${creating ? styles.assignContent : styles.editContent}`}>
-          {!ownTask ? <div className={`shrink-0 flex-wrap items-center justify-end gap-2 ${supervisorAssigning && !loading ? 'hidden lg:flex' : 'flex'}`}>{backToTasks}</div> : null}
+          {!ownTask ? <div className={`shrink-0 flex-wrap items-center justify-end gap-2 ${backRowDisplay}`}>{backToTasks}</div> : null}
           {!loading ? assignmentDetails : null}
           {!loading && taskManager && task ? <TemporaryTaskProgress task={task} supervisor={supervisor}
             onSaved={(updated) => { setTask(updated); setProgressRevision((value) => value + 1); }} /> : null}
@@ -753,10 +797,11 @@ function ScopedTaskEditor({ taskId, mode, companyId, viewer, listHref, initialRe
                   className={`workspace-panel ${styles.assignPanel}`}
                   aria-label="Task details"
                 >
-                  <header className={`${styles.assignPanelHeading}${adminCreating ? ` ${styles.assignCompanyHeading}` : ''}`}>
+                  <header className={`${styles.assignPanelHeading}${adminCreating ? ` ${styles.assignCompanyHeading}` : ''}${adminNewAssignment ? ` ${styles.newAssignmentHeading}` : ''}`}>
                     {creating && !editingRepeat ? (
                       <div className={styles.assignmentModeHeading}>
                         <h2>Task details</h2>
+                        {adminNewAssignment ? <div className="justify-self-end sm:hidden">{backToTasks}</div> : null}
                         <fieldset disabled={saving} className={styles.assignmentMode}>
                           <legend className="sr-only">Assignment mode</legend>
                           <label>
@@ -779,7 +824,7 @@ function ScopedTaskEditor({ taskId, mode, companyId, viewer, listHref, initialRe
                   </header>
                   <div className={`${styles.assignPanelBody} space-y-3`}>
                     <div className={creating ? styles.assignFields : styles.editFieldGrid}>
-                      {repeating ? (
+                      {creating ? (
                         <div className="min-w-0 sm:col-span-2">
                           <div className="flex items-center justify-between gap-2">
                             <label htmlFor={titleId} className="text-sm font-medium">Task title</label>
@@ -802,33 +847,19 @@ function ScopedTaskEditor({ taskId, mode, companyId, viewer, listHref, initialRe
                           onChange={(event) => setForm({ ...form, dueDate: event.target.value })}
                         />
                       </label> : null}
-                      {!repeating ? importanceField : null}
+                      {!creating ? importanceField : null}
                     </div>
-                    {!adminCreating && !supervisorAssigning ? departmentField : null}
-                    {!adminCreating && !supervisorAssigning && selectedDepartment?.shopId ? (
-                      <div className="text-sm [overflow-wrap:anywhere]">
-                        <p className="font-medium">Shop for this department</p>
-                        <p>{selectedDepartment.shopName}</p>
-                        {task && departmentId === task.departmentId && task.shopId !== selectedDepartment.shopId ? (
-                          <p className="text-[var(--muted)]">This task keeps its saved shop attribution when you edit other fields.</p>
-                        ) : null}
+                    {adminCreating ? (
+                      <div className="flex gap-3 empty:hidden [&>*]:flex-1 [&_select]:text-ellipsis">
+                        {shopField}
+                        {departmentField}
                       </div>
-                    ) : canChooseShop ? (
-                      <label className="block min-w-0 text-sm font-medium">
-                        Shop
-                        <select className={field} value={selectorValue} disabled={saving}
-                          onChange={(event) => changeShop(event.target.value)}>
-                          {!task ? <option value="" disabled>Choose a shop (optional)</option> : null}
-                          <option value={noShop}>No shop</option>
-                          {savedShopUnavailable ? <option value={task?.shopId ?? ''} disabled>Saved shop details unavailable</option> : null}
-                          {shopChoiceUnavailable && shopChoice && shopChoice !== task?.shopId ? (
-                            <option value={shopChoice} disabled>Selected shop unavailable</option>
-                          ) : null}
-                          {shops.map((shop) => <option key={shop.id} value={shop.id}>{shopLabel(shop)}</option>)}
-                        </select>
-                      </label>
-                    ) : null}
-                    {adminCreating ? departmentField : null}
+                    ) : (
+                      <>
+                        {!supervisorAssigning ? departmentField : null}
+                        {shopField}
+                      </>
+                    )}
                     {shopChoiceUnavailable ? <p role="alert" className="text-sm text-[var(--danger)]">
                       The selected shop is unavailable.{' '}
                       <button type="button" className="overview-text-action" onClick={() => setShopChoice(undefined)}>Undo shop selection</button>
@@ -836,22 +867,18 @@ function ScopedTaskEditor({ taskId, mode, companyId, viewer, listHref, initialRe
                     {organization.result?.error ? <p role="status" className="text-sm text-[var(--muted)]">{organization.result.error}{' '}
                       <button type="button" className="overview-text-action" onClick={organization.refresh}>Retry departments</button>
                     </p> : null}
-                    <label className="block text-sm font-medium">
-                      Description{' '}
-                      {creating ? (
-                        <span className="font-normal text-[var(--muted)]">(optional)</span>
-                      ) : null}
-                      <textarea
-                        maxLength={10000}
-                        className={`${field} ${creating ? 'resize-none' : styles.editDescription}`}
-                        rows={3}
-                        placeholder={
-                          creating ? 'Add instructions for the people doing the work' : undefined
-                        }
-                        value={form.description}
-                        onChange={(event) => setForm({ ...form, description: event.target.value })}
-                      />
-                    </label>
+                    {creating ? (
+                      <OptionalDescription value={form.description} rows={3}
+                        initiallyOpen={Boolean(repeatSchedule?.description)}
+                        placeholder="Add instructions for the people doing the work"
+                        onChange={(description) => setForm({ ...form, description })} />
+                    ) : (
+                      <label className="block text-sm font-medium">
+                        Description
+                        <textarea maxLength={10000} rows={3} className={`${field} ${styles.editDescription}`}
+                          value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} />
+                      </label>
+                    )}
                     {repeating ? (
                       <TaskRepeatFields disabled={saving} draft={repeatDraft}
                         minimumStartDate={editingRepeat ? undefined : dateInput(new Date().toISOString())} onChange={setRepeatDraft} />
@@ -885,23 +912,10 @@ function ScopedTaskEditor({ taskId, mode, companyId, viewer, listHref, initialRe
                                 }
                               />
                             </label>
-                            <label className="block text-sm font-medium">
-                              Description
-                              <textarea
-                                maxLength={10000}
-                                className={field}
-                                value={item.description}
-                                onChange={(event) =>
-                                  setAdditional((rows) =>
-                                    rows.map((row) =>
-                                      row.key === item.key
-                                        ? { ...row, description: event.target.value }
-                                        : row,
-                                    ),
-                                  )
-                                }
-                              />
-                            </label>
+                            <OptionalDescription value={item.description}
+                              onChange={(description) => setAdditional((rows) => rows.map((row) =>
+                                row.key === item.key ? { ...row, description } : row,
+                              ))} />
                             <label className="block text-sm font-medium">
                               Due date
                               <input

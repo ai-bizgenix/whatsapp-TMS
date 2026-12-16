@@ -45,6 +45,15 @@ export class TaskController {
     return this.tasks.list(auth, company, filters);
   }
 
+  @Get('report-people')
+  @Header('Cache-Control', 'private, no-store')
+  reportPeople(
+    @Headers('authorization') auth: string,
+    @Headers('x-company-id') company: string,
+  ) {
+    return this.tasks.reportPeople(auth, company);
+  }
+
   @Get('assignees')
   @Header('Cache-Control', 'private, no-store')
   assigneeOptions(
@@ -183,6 +192,35 @@ export class TaskController {
           page,
           assignmentType,
         );
+  }
+
+  @Get(':taskId/report-collectors')
+  @Header('Cache-Control', 'private, no-store')
+  reportCollectors(
+    @Headers('authorization') auth: string,
+    @Headers('x-company-id') company: string,
+    @Param('taskId') taskId: string,
+    @Query() query: Parameters<TaskService['reportCollectors']>[3],
+  ) {
+    return this.tasks.reportCollectors(auth, company, taskId, query);
+  }
+
+  @Patch(':taskId/temporary-assignments/:assignmentId/report-collector')
+  @Header('Cache-Control', 'private, no-store')
+  changeReportCollector(
+    @Headers('authorization') auth: string,
+    @Headers('x-company-id') company: string,
+    @Param('taskId') taskId: string,
+    @Param('assignmentId') assignmentId: string,
+    @Body() body: Parameters<TaskService['changeReportCollector']>[4],
+  ) {
+    return this.tasks.changeReportCollector(
+      auth,
+      company,
+      taskId,
+      assignmentId,
+      body,
+    );
   }
 
   @Post(':taskId/forward')

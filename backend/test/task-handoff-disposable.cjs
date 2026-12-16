@@ -46,10 +46,18 @@ async function main() {
   const http = require('supertest');
   const { issueSessionToken } = require('../src/modules/auth/credentials.ts');
   const { CoreService } = require('../src/modules/core/core.service.ts');
+  const { AssistanceModule } = require('../src/modules/assistance/assistance.module.ts');
   const { TaskService } = require('../src/modules/task/task.service.ts');
   const { TaskController } = require('../src/modules/task/task.controller.ts');
+  const {
+    TaskRescheduleController, TaskRescheduleNotificationsController,
+  } = require('../src/modules/task/task-reschedule.controller.ts');
+  const { TaskRescheduleService } = require('../src/modules/task/task-reschedule.service.ts');
+  const { DashboardService } = require('../src/modules/dashboard/dashboard.service.ts');
   const { TaskDeletionNotificationsController } = require('../src/modules/task/task-deletion-notifications.controller.ts');
   const { TaskDeletionNotifications } = require('../src/modules/task/task-deletion-notifications.ts');
+  const { TaskReportingNotificationsController } = require('../src/modules/task/task-reporting-notifications.controller.ts');
+  const { TaskReportingNotifications } = require('../src/modules/task/task-reporting-notifications.ts');
   const {
     EmployeeController,
   } = require('../src/modules/employee/employee.controller.ts');
@@ -140,9 +148,13 @@ async function main() {
     const drive = createDriveFixture();
     const tasks = new TaskService(core, undefined, undefined, drive.service);
     const module = await Test.createTestingModule({
+      imports: [AssistanceModule],
       controllers: [
+        TaskRescheduleController,
+        TaskRescheduleNotificationsController,
         TaskController,
         TaskDeletionNotificationsController,
+        TaskReportingNotificationsController,
         EmployeeController,
         ReportController,
         ReportPhotoController,
@@ -151,7 +163,9 @@ async function main() {
       providers: [
         { provide: CoreService, useValue: core },
         { provide: TaskService, useValue: tasks },
+        TaskRescheduleService,
         TaskDeletionNotifications,
+        TaskReportingNotifications,
         { provide: EmployeeService, useValue: new EmployeeService(core) },
         { provide: ReportService, useValue: new ReportService(core) },
         TemporaryEmployeesService,
@@ -187,6 +201,17 @@ async function main() {
       storeLeads,
       upgraded,
     };
+    const verifyReschedules = () => require('./task-reschedule.integration.cjs')({
+      ...fixtures, reschedules: module.get(TaskRescheduleService), dashboard: new DashboardService(core),
+    });
+    if (process.argv[3] === '--push-only') {
+      await require('./web-push.integration.cjs')({ ...fixtures, core });
+      return;
+    }
+    if (process.argv[3] === '--reschedules-only') {
+      await verifyReschedules();
+      return;
+    }
     await require('./task-forwarding.integration.cjs')(fixtures);
     const excluded = (
       await call('post', '/employees', fixtures.adminSession, company.id)
@@ -323,6 +348,8 @@ async function main() {
       drive,
     });
     await verifyTemporaryTaskReport(fixtures);
+    await require('./temporary-reporting.integration.cjs')(fixtures);
+    await verifyReschedules();
   } finally {
     if (app) await app.close();
     for (const source of [runtime, upgraded])

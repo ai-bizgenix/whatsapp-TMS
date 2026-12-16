@@ -213,11 +213,12 @@ module.exports = async function verifyTaskForwardingProtection({
   assert.deepEqual(employeeHistory[0].newAssignees, [
     { id: employee.id, name: employee.name },
   ]);
-  assert.ok(
-    !JSON.stringify([employeeView, employeeHistory]).includes(
-      protectedAssignment.id,
-    ),
-  );
+  const { ownAssignmentId, ...employeeDetails } = employeeView;
+  assert.equal(ownAssignmentId, protectedAssignment.id);
+  // Only the employee's own request target is public. The handoff graph and
+  // all other assignment IDs remain scoped to management and audit history.
+  const privateFields = JSON.stringify([employeeDetails, employeeHistory]);
+  for (const { id } of beforeRows) assert.ok(!privateFields.includes(id));
   assert.ok(!Object.hasOwn(employeeView, 'forwardedAssignments'));
   const unchangedHistory = await history(task);
   assert.equal(unchangedHistory.length, 2);

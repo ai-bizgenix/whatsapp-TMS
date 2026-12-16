@@ -2,11 +2,12 @@ import { PhotoIcon, XMarkIcon } from '@heroicons/react/24/outline';
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import type { Task } from '../dashboard/types';
-import { ApiError } from '../lib/api';
+import { ApiError, apiBlob } from '../lib/api';
 import { AdminReviewRejectionDialog } from './AdminReviewRejectionDialog';
 import type { AdminRejectionSubmission } from './AdminReviewRejectionDialog';
 import { openTaskReviewPhoto } from './TaskReviewPhoto';
 import { hierarchyBulkLimit, hierarchyMessageLimit } from './task-hierarchy';
+import { reviewEmployeeName } from './task-hierarchy-data';
 import type { HierarchyEvent, HierarchyReviewItem, TaskHierarchy } from './task-hierarchy-data';
 import { useAdminTaskHierarchy } from './useAdminTaskHierarchy';
 import styles from './SupervisorTaskReviews.module.css';
@@ -295,7 +296,8 @@ function AdminReviewItem({ companyId, item, reviews }: { companyId: string; item
   return (
     <li className={styles.rowReview} data-admin-review-item={item.id} data-stage={item.stage}>
       <div className={adminStyles.strip} data-admin-update="employee">
-        <p className={styles.message}><span className="sr-only">Employee update: </span>{item.note ?? 'No update note.'}</p>
+        <p className={styles.message}><span className="sr-only">Employee update: </span>
+          {item.temporaryEmployeeName && <strong>{reviewEmployeeName(item)}: </strong>}{item.note ?? 'No update note.'}</p>
         {item.hasPhoto ? (
           <UpdatePhoto id={item.id} label="Open employee update photo in new tab"
             readPhoto={(id, signal) => reviews.readPhoto(companyId, id, signal)} />
@@ -309,7 +311,8 @@ function AdminReviewItem({ companyId, item, reviews }: { companyId: string; item
             </button>
             <label className={adminStyles.selection}>
               <input type="checkbox" className="size-4 accent-[var(--workspace-primary)]"
-                aria-label={'Select review for ' + item.title} checked={reviews.selected.some(({ id }) => id === item.id)}
+                aria-label={'Select review for ' + item.title + (item.temporaryEmployeeName ? ' — ' + item.temporaryEmployeeName : '')}
+                checked={reviews.selected.some(({ id }) => id === item.id)}
                 disabled={reviews.pending || Boolean(reviews.selectionCompany && reviews.selectionCompany !== companyId)}
                 onChange={(event) => reviews.select(companyId, item.id, event.target.checked)} />
             </label>
@@ -348,7 +351,13 @@ export function AdminTaskReviewEvidence({ task, reviews, fallback }: {
       {row.items.map((item) => <AdminReviewItem key={item.id} companyId={task.companyId} item={item} reviews={reviews} />)}
       {row.submitted.map((update) => (
         <li key={update.id} className={adminStyles.strip} data-admin-update="supervisor">
-          <p className={styles.message}><span className="sr-only">Supervisor update: </span>{update.message}</p>
+          <p className={styles.message}><span className="sr-only">Supervisor update: </span>
+            {update.temporaryEmployeeName && <strong>{update.temporaryEmployeeName}: </strong>}{update.message}</p>
+          {update.hasPhoto && update.progressUpdateId ? (
+            <UpdatePhoto id={update.progressUpdateId} label={`Open update photo for ${update.temporaryEmployeeName ?? 'Supervisor report'} in new tab`}
+              readPhoto={(id, signal) => apiBlob(`/tasks/${encodeURIComponent(task.id)}/updates/${encodeURIComponent(id)}/photo`,
+                { headers: { 'x-company-id': task.companyId }, signal })} />
+          ) : null}
         </li>
       ))}
     </ul>

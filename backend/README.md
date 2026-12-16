@@ -463,3 +463,23 @@ reservation. No photo expiry or background cleanup is scheduled.
   mocked migration checks. The legacy `npm run test:integration` command
   replays archived migrations and is unsuitable for this workflow.
 - `node ./node_modules/typescript/bin/tsc --noEmit --incremental false` checks types.
+
+## Deploying Web Push
+
+1. Serve the frontend over HTTPS. Keep the manifest, icons and `/sw.js` on the frontend origin, and forward `/api` to Nest. For a separate backend host, set `TMS_API_UPSTREAM` to its API URL before building the frontend.
+2. Generate one VAPID key pair in a private environment using the installed `web-push generate-vapid-keys` CLI. Store the pair in the backend secret store as `WEB_PUSH_PUBLIC_KEY` and `WEB_PUSH_PRIVATE_KEY`. Set `WEB_PUSH_SUBJECT` to a monitored `mailto:` address. Keep the pair stable across deployments. The authenticated status API returns the public key.
+3. With separate authorization for the target database, apply the active migration chain through `CreateWebPush1795055400056`. Give the runtime role SELECT, INSERT, UPDATE and DELETE on `public.web_push_devices` and `public.web_push_deliveries`, plus its existing read permissions. Verify the migration ledger before enabling subscriptions.
+4. Set `WEB_PUSH_WORKER_ENABLED=true` on a continuously running Nest process and allow outbound TLS to the supported browser push providers. A request-only serverless process cannot guarantee timer execution. API replicas can leave the worker disabled.
+5. Enable notifications from **My Account** on each device. On iOS 16.4 or later, add TMS to the Home Screen and open it there first. Test Android, iOS and desktop with the app closed. Confirm clicking a notification requires a valid TMS session, one device can unsubscribe independently, and logout stops future sends for that session.
+
+The worker checks committed assignments, deletion and reporting notices, reschedule decisions and pending Admin reschedule reviews every 30 seconds. It considers eligible events from the preceding day that occurred after device enrollment. Notifications contain generic text. Each device and event has a unique database claim. HTTP 429 and 503 responses are eligible for up to four total attempts. A timeout, lost response or crash after the claim leaves the delivery terminal and can result in a missed notification. Provider acceptance does not confirm display. The in-app records remain available. After logout, session expiry or password invalidation, enable push again under the new session.
+
+### Android Chrome and iOS Home Screen checklist
+
+Use a non-production HTTPS origin, synthetic accounts and a worker configured for that origin. Record the OS, browser version and result for each device.
+
+- [ ] Install from Chrome's menu on Android. On iOS 16.4 or later, use Safari's **Share → Add to Home Screen**. Launch from each new icon and sign in.
+- [ ] In **My Account**, deny the first notification request. Confirm ordinary task use still works. Reset the OS or site permission, tap **Enable on this device**, allow notifications and reopen the app to confirm enrollment persists.
+- [ ] Assign a new task to the enrolled account while the app is open. Repeat with the app in the background and again with its window closed. Check each device for a single generic alert per test event.
+- [ ] Tap an alert. Confirm it opens TMS Tasks for the signed-in account. Repeat after signing out with an already-posted alert and confirm private tasks require authentication.
+- [ ] Disable push on one device. Create another task and confirm only the enrolled device receives it. Sign out of that device, create one more event and confirm that session receives no new alert.

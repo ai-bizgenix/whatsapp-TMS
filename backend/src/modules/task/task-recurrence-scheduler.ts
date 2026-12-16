@@ -27,8 +27,27 @@ export class TaskRecurrenceScheduler implements OnModuleDestroy {
     this.running = this.recurrences
       .runDue()
       .then(() => undefined)
-      .catch(() => {
-        this.logger.error('Could not check for due repeat tasks.');
+      .catch((error: unknown) => {
+        const code = (error as { code?: unknown })?.code;
+        const details: string[] = [];
+        if (
+          error instanceof Error &&
+          [
+            'Connection terminated unexpectedly',
+            'timeout exceeded when trying to connect',
+            'Connection terminated due to connection timeout',
+          ].includes(error.message)
+        ) {
+          details.push(error.message);
+        }
+        if (
+          typeof code === 'string' &&
+          /^(?:[0-9A-Z]{5}|E[A-Z]{4,18})$/.test(code)
+        )
+          details.push(code);
+        this.logger.error(
+          ['Could not check for due repeat tasks.', ...details].join(' '),
+        );
       })
       .finally(() => {
         this.running = undefined;

@@ -688,14 +688,15 @@ module.exports = async function verifyTaskProgressMigrations(options) {
     assert.deepEqual(await receipt(), originalReceipt);
     assert.deepEqual(await savedAssignmentHistory(), assignmentHistoryBefore);
     const [legacyAssignmentAfter] = await source.query(
-      `SELECT to_jsonb(a) - 'assignment_type' - 'temporary_employee_id' AS saved,
-        assignment_type, temporary_employee_id FROM public.task_assignments a WHERE id = $1`,
+      `SELECT to_jsonb(a) - 'assignment_type' - 'temporary_employee_id' - 'rescheduled_due_at' AS saved,
+        assignment_type, temporary_employee_id, rescheduled_due_at FROM public.task_assignments a WHERE id = $1`,
       [pendingActive],
     );
     assert.deepEqual(legacyAssignmentAfter, {
       ...legacyAssignmentBefore,
       assignment_type: 'INTERNAL',
       temporary_employee_id: null,
+      rescheduled_due_at: null,
     });
 
     const [department, otherDepartment] = await source.query(

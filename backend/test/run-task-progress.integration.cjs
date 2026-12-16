@@ -1,8 +1,10 @@
 'use strict';
 
-// node -r ts-node/register/transpile-only test/run-task-progress.integration.cjs --disposable [--with-app]
+// node -r ts-node/register/transpile-only test/run-task-progress.integration.cjs --disposable [--with-app|--with-reschedules|--with-push|--with-dashboard]
 const assert = require('node:assert/strict');
-const { spawn, spawnSync } = require('node:child_process');
+const { execFile, spawn, spawnSync } = require('node:child_process');
+const { once } = require('node:events');
+const { promisify } = require('node:util');
 const { randomBytes, randomInt } = require('node:crypto');
 const {
   mkdtemp,
@@ -21,10 +23,12 @@ const { activeMigrations } = require('../src/database/neon-cli.ts');
 const verifyTaskProgressMigrations = require('./task-progress-migrations.integration.cjs');
 
 async function main() {
-  const withApp = process.argv.includes('--with-app');
+  const appMode = process.argv[3];
+  const withApp = ['--with-app', '--with-reschedules', '--with-push'].includes(appMode);
+  const withDashboard = appMode === '--with-dashboard';
   assert.deepEqual(
     process.argv.slice(2),
-    withApp ? ['--disposable', '--with-app'] : ['--disposable'],
+    withApp || withDashboard ? ['--disposable', appMode] : ['--disposable'],
     'Explicitly approve use of a disposable local cluster.',
   );
   const backend = path.resolve(__dirname, '..');
@@ -92,6 +96,7 @@ async function main() {
         '--pwfile=' + passwordFile,
         '--encoding=UTF8',
         '--locale=C',
+        ...(withDashboard ? ['--no-sync'] : []),
       ],
       pgOptions,
     );
@@ -134,6 +139,16 @@ async function main() {
     });
 
     const admin = await open('postgres');
+    if (withDashboard) {
+      await admin.query('CREATE DATABASE tms_progress_app');
+      const db = await open('tms_progress_app', activeMigrations);
+      await db.runMigrations({ transaction: 'all' });
+      const { seedDashboardReporting, verifyDashboardReporting } = require('./dashboard-reporting.integration.cjs');
+      const fixture = await seedDashboardReporting(db);
+      await verifyDashboardReporting(fixture);
+      await require('./dashboard-overview.integration.cjs')(fixture);
+      return;
+    }
     await admin.query('CREATE DATABASE tms_progress_upgrade');
     await admin.query('CREATE DATABASE tms_progress_app');
     const prior = await open(
@@ -170,10 +185,13 @@ async function main() {
       );
       await fresh.query(`
         GRANT DELETE ON public.employee_departments, public.supervisor_departments,
-          public.task_progress_photo_uploads TO ${runtime}`);
+          public.task_progress_photo_uploads, public.web_push_devices, public.web_push_deliveries TO ${runtime}`);
       await fresh.query(`
         GRANT EXECUTE ON FUNCTION public.provision_company(uuid, integer, text, text, text[], boolean, text)
         TO ${runtime}`);
+      if (appMode === '--with-push') {
+        await fresh.query(`GRANT DELETE ON public.revoked_web_sessions TO ${runtime}`);
+      }
       const config = path.join(directory, 'disposable.json');
       await writeFile(
         config,
@@ -183,30 +201,36 @@ async function main() {
         }),
         { flag: 'wx' },
       );
-      const app = spawnSync(
+      const app = spawn(
         process.execPath,
         [
           '-r',
           'ts-node/register/transpile-only',
           'test/task-handoff-disposable.cjs',
           config,
+          ...(appMode === '--with-reschedules' ? ['--reschedules-only'] : []),
+          ...(appMode === '--with-push' ? ['--push-only'] : []),
         ],
         { cwd: backend, env, stdio: 'inherit', windowsHide: true },
       );
-      if (app.error) throw app.error;
-      assert.equal(app.status, 0, 'The disposable handoff API suite failed.');
+      const [status] = await once(app, 'close');
+      assert.equal(status, 0, 'The disposable handoff API suite failed.');
     }
   } finally {
     for (const source of connections.reverse()) {
       if (source.isInitialized) await source.destroy();
     }
     if (postgres?.pid && postgres.exitCode === null) {
-      const stopped = spawnSync(
+      // Drain the postmaster's log pipe while it shuts down. Blocking Node here
+      // can stall PostgreSQL on Windows even after all client connections close.
+      const closed = once(postgres, 'close');
+      await promisify(execFile)(
         binaries.pg_ctl,
-        ['-D', cluster, '-m', 'fast', 'stop'],
+        ['-D', cluster, '-m', 'fast', '-W', 'stop'],
         pgOptions,
       );
-      assert.equal(stopped.status, 0, stopped.stderr);
+      const [status] = await closed;
+      assert.equal(status, 0, postgresLog);
     }
     assert.equal(path.dirname(path.resolve(directory)), base);
     await rm(directory, { recursive: true, force: true });

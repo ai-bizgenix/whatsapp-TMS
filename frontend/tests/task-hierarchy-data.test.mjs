@@ -37,6 +37,22 @@ test('uses the confirmed report and decisions even when the next GET fails', () 
   });
 });
 
+test('keeps own evidence and two temporary reports from the same collector separate', () => {
+  const own = { ...item('own', '2026-12-10T08:00:00Z'), employeeId: 'collector', assignmentId: 'ordinary' };
+  const first = { ...own, id: 'first', assignmentId: 'temp-one', temporaryEmployeeId: 'worker-one' };
+  const rejection = { type: 'SUPERVISOR_REJECTED', message: 'Check again', occurredAt: '2026-12-10T09:00:00Z' };
+  const second = { ...first, id: 'second', assignmentId: 'temp-two', temporaryEmployeeId: 'worker-two', events: [rejection] };
+  const revised = { ...first, id: 'corrected', recordedAt: '2026-12-11T09:00:00Z' };
+  const items = [own, first, second, revised];
+  const row = supervisorReviewRows(items).get('task');
+  assert.deepEqual(row.evidence, [own, revised, second]);
+  assert.deepEqual(row.actions, row.evidence);
+  const branches = employeeHierarchyByTask(items, 'assignmentId');
+  assert.deepEqual(branches.get('temp-two'), { latest: second, rejection });
+  assert.deepEqual(branches.get('temp-one'), { latest: revised, rejection: undefined });
+  assert.deepEqual(branches.get('ordinary'), { latest: own, rejection: undefined });
+});
+
 test('recognizes a returned Supervisor review follow-up with exact revisions or ordered legacy timestamps', () => {
   const returned = { type: 'ADMIN_REJECTED', actorRole: 'ADMIN', stage: 'SUPERVISOR_REWORK',
     revision: null, occurredAt: '2026-12-11T11:00:00.000100Z' };

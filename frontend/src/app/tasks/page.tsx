@@ -15,15 +15,19 @@ import type { Company } from '../companies/company-types';
 import { organizationDepartments, organizationPath, shopLabel, taskShopLabel, useOrganization, type Organization } from '../companies/organization-api';
 import { TaskAssistance } from '../assistance/TaskAssistance';
 import { loadCompanyOverviews } from '../dashboard/company-overview';
-import type { Employee, PaginatedResponse, Task, TaskProgressPreview, TemporaryEmployee } from '../dashboard/types';
+import type { Employee, PaginatedResponse, ReportingAssignment, Task, TaskProgressPreview, TemporaryEmployee } from '../dashboard/types';
 import { temporaryDirectoryPath } from '../employees/temporary-directory';
 import { api, ApiError, apiBlob } from '../lib/api';
-import { formatDateInIndia, INDIA_TIME_ZONE } from '../lib/date';
+import { formatDateInIndia, indiaCalendarDate } from '../lib/date';
 import { useLatestRequest } from '../lib/useLatestRequest';
 import { getWorkspaceNavItems, routeSection } from '../lib/workspace';
-import { taskListView, taskStatusLabels, taskWorkflow } from './task-presentation';
+import { canUpdateReport, employeeTaskInView, reportingInView, taskListView, taskStatusLabels, taskWorkflow, type EmployeeWorkType } from './task-presentation';
 import { TaskDepartmentField } from './TaskDepartmentField';
 import { TaskDeleteDialog } from './TaskDeleteDialog';
+import { FreezeTasks } from './FreezeTasks';
+import { collectRequests, latestAssignmentReplies, type FreezeRequest } from './freeze-requests';
+import { RescheduleMessage, useRescheduleNames } from './reschedule-messages';
+import { RequestRescheduleDialog, type RescheduleTarget } from './RequestRescheduleDialog';
 import { TaskForwardDialog } from './TaskForwardDialog';
 import { TaskForwardedBadge } from './TaskForwardedBadge';
 import { TaskAssigneeNames, TemporaryEmployeeBadge } from './TaskAssigneeNames';
@@ -38,19 +42,15 @@ import { openTaskReviewPhoto } from './TaskReviewPhoto';
 import { readTaskHandoffs, TaskAssignmentHistory, TaskUpdates, type TaskHandoff } from './TaskUpdates';
 import { saveTaskProgress, saveTemporaryTaskProgress } from './task-progress';
 import { orderCompanyTasks, pageCompanyTasks } from './task-list-data';
-import { employeeHierarchyByTask, employeeNeedsFreshUpdate, useTaskHierarchy, type HierarchyEvent } from './task-hierarchy';
+import { employeeHierarchyByTask, employeeNeedsFreshUpdate, useTaskHierarchy, type HierarchyEvent, type HierarchyReviewItem } from './task-hierarchy';
 import styles from './tasks.module.css';
 
 const field = 'workspace-field h-11 min-w-0 w-full rounded-lg border px-3 text-sm';
 const initialFilters = { assignee: '', temporaryEmployeeId: '', supervisor: '', datePeriod: '', departmentId: '', shopId: '' };
 const temporaryAssigneePrefix = 'temporary:';
-const taskViews = [['active', 'Active Tasks'], ['done', 'Done Tasks']] as const;
+const taskViews = [['active', 'Active Tasks'], ['done', 'Done Tasks'], ['freeze', 'Freeze Tasks']] as const;
 type TaskView = (typeof taskViews)[number][0];
 type SupervisorScope = 'all' | 'mine' | 'team';
-const indiaReportingDate = new Intl.DateTimeFormat('en-CA', {
-  year: 'numeric', month: '2-digit', day: '2-digit', timeZone: INDIA_TIME_ZONE,
-});
-const todayInIndia = () => indiaReportingDate.format(new Date());
 
 type CompanyData<T> = { company: Company; data: T | null };
 
@@ -161,9 +161,9 @@ type TaskUpdatePreview = TaskProgressPreview & {
 
 type UpdatePhoto = Parameters<typeof openTaskReviewPhoto>[0];
 
-function TaskLatestUpdate({ update, taskTitle, mobile, submitted, photo, assigneeName }: {
+function TaskLatestUpdate({ update, taskTitle, mobile, submitted, photo, assigneeName, showPhotoAttachment }: {
   update: TaskUpdatePreview; taskTitle: string; mobile: boolean; submitted?: boolean;
-  photo?: UpdatePhoto; assigneeName?: string;
+  photo?: UpdatePhoto; assigneeName?: string; showPhotoAttachment?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [truncated, setTruncated] = useState(false);
@@ -216,6 +216,8 @@ function TaskLatestUpdate({ update, taskTitle, mobile, submitted, photo, assigne
           onClick={() => void openTaskReviewPhoto(photo)}>
           {photoIcon}
         </button>
+      ) : showPhotoAttachment && update.hasPhoto ? (
+        <span className="shrink-0 text-xs" title="Photo attached">Photo attached</span>
       ) : null}
     </div>
   );
@@ -241,8 +243,33 @@ function EmployeeTaskRejection({ event, needsFreshUpdate, dayLocked }: {
   );
 }
 
-function EmployeeTaskDetails({ task, shop, revision }: {
-  task: Task; shop?: string; revision: number;
+type ReturnNote = { message: string; name?: string; repliedAt: string };
+
+function EmployeeEvidence({ dailyUpdate, review, returnNote, title, mobile, dayLocked, readPhoto, reporting }: {
+  dailyUpdate?: TaskUpdatePreview; review?: { latest: HierarchyReviewItem; rejection?: HierarchyEvent };
+  returnNote?: ReturnNote;
+  title: string; mobile: boolean; dayLocked: boolean; readPhoto: UpdatePhoto['readPhoto']; reporting?: boolean;
+}) {
+  const published = review?.latest;
+  const latest = published && (!dailyUpdate || Date.parse(published.recordedAt) > Date.parse(dailyUpdate.recordedAt))
+    ? { updateId: published.progressUpdateId, status: published.progressKind, recordedAt: published.recordedAt,
+      note: published.note, hasPhoto: published.hasPhoto } : dailyUpdate;
+  const submitted = Boolean(published && published.progressUpdateId === latest?.updateId);
+  const rejection = review?.rejection && employeeNeedsFreshUpdate(review.rejection, published?.recordedAt)
+    ? review.rejection : undefined;
+  const showReply = returnNote && (!latest || Date.parse(returnNote.repliedAt) > Date.parse(latest.recordedAt));
+  return <>
+    {showReply ? <RescheduleMessage name={returnNote.name} message={returnNote.message} /> :
+      latest ? <TaskLatestUpdate key={latest.updateId} update={latest} taskTitle={title} mobile={mobile} submitted={submitted}
+      showPhotoAttachment={reporting}
+      photo={submitted && published?.hasPhoto ? { itemId: published.id, readPhoto } : undefined} /> : null}
+    {rejection ? <EmployeeTaskRejection event={rejection} dayLocked={dayLocked}
+      needsFreshUpdate={employeeNeedsFreshUpdate(rejection, latest?.recordedAt)} /> : null}
+  </>;
+}
+
+function EmployeeTaskDetails({ task, shop, revision, showHistories }: {
+  task: Task; shop?: string; revision: number; showHistories: boolean;
 }) {
   const [progressOpen, setProgressOpen] = useState(false);
   const [assignmentOpen, setAssignmentOpen] = useState(false);
@@ -260,7 +287,7 @@ function EmployeeTaskDetails({ task, shop, revision }: {
           </p>
         </div>
       </div>
-      <div className={styles.taskHistories}>
+      {showHistories ? <div className={styles.taskHistories}>
         <details onToggle={(event) => setProgressOpen(event.currentTarget.open)}>
           <summary>Progress history</summary>
           {progressOpen ? <TaskUpdates path={path} revision={revision} /> : null}
@@ -269,7 +296,7 @@ function EmployeeTaskDetails({ task, shop, revision }: {
           <summary>Assignment history</summary>
           {assignmentOpen ? <TaskAssignmentHistory path={path} /> : null}
         </details>
-      </div>
+      </div> : null}
     </section>
   );
 }
@@ -285,16 +312,30 @@ function TasksList() {
   const admin = role === 'ADMIN';
   const supervisor = role === 'SUPERVISOR';
   const employee = role === 'EMPLOYEE';
-  const showDueToday = !supervisor && !admin;
+  const freezeView = requestedView === 'freeze' && (employee || supervisor || admin);
+  const linkedRequestId = freezeView ? searchParams.get('requestId') : null;
   const mobile = useTaskMobileViewport(admin || employee || supervisor);
   const updateLayout = admin || supervisor;
   const mobileUpdateLayout = mobile && updateLayout;
   const teamMember = employee || supervisor;
-  const { canLoadCompanyData, companies, selectedCompany } = useCompanies();
+  const { canLoadCompanyData, companies, selectedCompany, selectCompany, loading: companiesLoading, error: companyError } = useCompanies();
   const activeCompanies = useMemo(() => companies.filter(({ status }) => status === 'active'), [companies]);
   const workspaceCompanyId = selectedCompany?.id ?? viewer?.companyId;
   const filterCompanyId = searchParams.get('company');
   const companyId = admin ? activeCompanies.find(({ id }) => id === filterCompanyId)?.id : workspaceCompanyId;
+  const linkCompany = linkedRequestId && filterCompanyId ? activeCompanies.find(({ id }) => id === filterCompanyId) : undefined;
+  const companyMismatch = Boolean(linkedRequestId && filterCompanyId && filterCompanyId !== companyId);
+  const attemptedLink = useRef('');
+  useEffect(() => {
+    if (!linkedRequestId) { attemptedLink.current = ''; return; }
+    if (!companyMismatch || !linkCompany || admin || companiesLoading) return;
+    const key = JSON.stringify([linkedRequestId, linkCompany.id]);
+    if (attemptedLink.current === key) return;
+    attemptedLink.current = key;
+    selectCompany(linkCompany.id);
+  }, [admin, companiesLoading, companyMismatch, linkCompany, linkedRequestId, selectCompany]);
+  const freezeCompanyIds = useMemo(() => companyId ? [companyId] : admin ? activeCompanies.map(({ id }) => id) : [],
+    [activeCompanies, admin, companyId]);
   const hierarchyCompanyId = teamMember ? companyId : undefined;
   const adminCompanyIds = useMemo(() => admin && canLoadCompanyData
     ? companyId ? [companyId] : activeCompanies.map(({ id }) => id)
@@ -316,10 +357,18 @@ function TasksList() {
   const latestEmployeeUpdates = useMemo(() => new Map(
     employeeDaily.summary?.latestUpdates.map((update) => [update.taskId, update]),
   ), [employeeDaily.summary?.latestUpdates]);
+  const latestReportingUpdates = useMemo(() => new Map(
+    employeeDaily.summary?.latestReportingUpdates?.map((update) => [update.assignmentId, update]),
+  ), [employeeDaily.summary?.latestReportingUpdates]);
+  const editableReporting = employeeDaily.summary?.editableReportingAssignmentIds;
+  const reportingDayRevision = editableReporting?.join(',');
   const employeeReviews = useMemo(
-    () => employeeHierarchyByTask(employee ? hierarchy.data?.items ?? [] : []),
+    () => employeeHierarchyByTask(employee ? hierarchy.data?.items.filter((item) => !item.temporaryEmployeeId) ?? [] : []),
     [employee, hierarchy.data?.items],
   );
+  const reportingReviews = useMemo(() => employeeHierarchyByTask(
+    employee ? hierarchy.data?.items.filter((item) => item.temporaryEmployeeId) ?? [] : [], 'assignmentId',
+  ), [employee, hierarchy.data?.items]);
   const employeeReviewRevision = employee
     ? hierarchy.data?.items.map(({ id, revision }) => `${id}:${revision}`).sort().join(',')
     : undefined;
@@ -350,8 +399,6 @@ function TasksList() {
   const [perPage, setPerPage] = useState(25);
   const [search, setSearch] = useState('');
   const [searchDismissed, setSearchDismissed] = useState(false);
-  const [dueTodaySelected, setDueTodaySelected] = useState(false);
-  const todayOnly = showDueToday && dueTodaySelected;
   const [showDateFilters, setShowDateFilters] = useState(false);
   const [period, setPeriod] = useState<'day' | 'month' | 'year'>('day');
   const [filters, setFilters] = useState(initialFilters);
@@ -360,18 +407,30 @@ function TasksList() {
   const departmentStructure = shopId
     ? (companyOrganizations?.find(({ data }) => data?.subcategories.some(({ id }) => id === shopId))?.data ?? structure)
     : structure;
-  const targetId = filters.departmentId || shopId || filters.temporaryEmployeeId ? null : requestedTaskId;
+  const employeeScope = employee && viewer && companyId ? JSON.stringify([companyId, viewer.id]) : '';
+  const [employeeFilter, setEmployeeFilter] = useState<{ scope: string; workType: EmployeeWorkType; reportPersonId: string }>();
+  const workType = employeeFilter?.scope === employeeScope ? employeeFilter.workType : 'all';
+  const reportPersonId = employeeFilter?.scope === employeeScope ? employeeFilter.reportPersonId : '';
+  const targetId = freezeView || filters.departmentId || shopId || filters.temporaryEmployeeId ? null : requestedTaskId;
   const [taskResult, setTaskResult] = useState<{ scopeKey: string; data: PaginatedResponse<Task> | Task[] }>();
   const scopedResult = taskResult?.scopeKey === scopeKey ? taskResult.data : undefined;
   const tasks = Array.isArray(scopedResult) ? pageCompanyTasks(scopedResult, page, perPage) : scopedResult;
   const requestPage = allCompanies ? undefined : page;
   const requestSize = allCompanies ? undefined : perPage;
   const [focused, setFocused] = useState<{ id: string; scopeKey: string; task?: Task; error?: string }>();
-  const [assistanceTaskId, setAssistanceTaskId] = useState<string>();
+  const [assistanceTarget, setAssistanceTarget] = useState<{ taskId: string; reportingAssignmentId?: string }>();
   const [forwardingTask, setForwardingTask] = useState<Task>();
+  const [editingForwardId, setEditingForwardId] = useState<string>();
   const [deletingTask, setDeletingTask] = useState<{ task: Task; scopeKey: string; viewerId: string }>();
+  const [rescheduleTarget, setRescheduleTarget] = useState<(RescheduleTarget & { viewerId: string })>();
+  const rescheduleTrigger = useRef<HTMLButtonElement>(null);
   const [activeQuickUpdateId, setActiveQuickUpdateId] = useState<string>();
   const [refreshAttempt, setRefreshAttempt] = useState(0);
+  const [reportPeopleResult, setReportPeopleResult] = useState<{
+    scopeKey: string; people?: { id: string; name: string }[]; error?: string;
+  }>();
+  const reportPeople = reportPeopleResult?.scopeKey === employeeScope ? reportPeopleResult : undefined;
+  const [replyRevision, setReplyRevision] = useState(0);
   const [detailAttempt, setDetailAttempt] = useState(0);
   const [updateNotice, setUpdateNotice] = useState('');
   const [busy, setBusy] = useState(true);
@@ -386,10 +445,13 @@ function TasksList() {
   const linkedResult = focused?.id === targetId && focused.scopeKey === scopeKey ? focused : undefined;
   const linked = linkedResult?.task ?? tasks?.items.find(({ id, companyId: taskCompany }) =>
     id === targetId && (!companyId || taskCompany === companyId));
-  const currentView = urlView ?? (linked ? taskListView(linked, employee) : 'active');
+  const currentView = urlView ?? (linked && !(employee && linked.reportingAssignments?.some((entry) => reportingInView(entry, 'active')))
+    ? taskListView(linked, employee) : 'active');
+  const selectedView = freezeView ? 'freeze' : currentView;
   const waitingForLinkedView = Boolean(targetId) && !urlView && !linkedResult;
-  const finalizedLink = employee && linked?.hierarchyCompleted ? linked : undefined;
-  const visibleLink = linked && !finalizedLink && taskListView(linked, employee) === currentView ? linked : undefined;
+  const finalizedLink = employee && workType === 'all' && linked?.hierarchyCompleted ? linked : undefined;
+  const visibleLink = linked && (employee ? employeeTaskInView(linked, currentView, workType, reportPersonId) : taskListView(linked, false) === currentView)
+    ? linked : undefined;
   const linkedId = visibleLink?.id;
   const searchKey = search.trim();
   const deleteTarget = updateLayout && deletingTask?.scopeKey === scopeKey && deletingTask.viewerId === viewer?.id
@@ -398,6 +460,61 @@ function TasksList() {
   useEffect(() => {
     if (employeeReviewRevision !== undefined) void refreshDaily();
   }, [employeeReviewRevision, refreshDaily]);
+
+  const refreshRescheduleData = useCallback(() => {
+    setReplyRevision((value) => value + 1);
+    setRefreshAttempt((attempt) => attempt + 1);
+    setDetailAttempt((attempt) => attempt + 1);
+    if (employee) void refreshDaily();
+  }, [employee, refreshDaily]);
+
+  useEffect(() => {
+    if (!canLoadCompanyData || !role) return;
+    let timer: number;
+    let afterScheduler: number | undefined;
+    function scheduleMidnight() {
+      window.clearTimeout(timer);
+      const tomorrow = indiaCalendarDate(Date.now() + 86_400_000);
+      timer = window.setTimeout(() => {
+        refreshRescheduleData();
+        // The backend releases assignments on its minute tick, which can finish after this read.
+        afterScheduler = window.setTimeout(refreshRescheduleData, 65_000);
+        scheduleMidnight();
+      }, Math.max(1, Date.parse(tomorrow + 'T00:00:00+05:30') - Date.now()));
+    }
+    const onVisible = () => { if (!document.hidden) { refreshRescheduleData(); scheduleMidnight(); } };
+    const onReturn = (event: PageTransitionEvent) => { if (event.persisted) onVisible(); };
+    scheduleMidnight();
+    window.addEventListener('tms:task-reschedule-changed', refreshRescheduleData);
+    window.addEventListener('pageshow', onReturn);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.clearTimeout(timer);
+      window.clearTimeout(afterScheduler);
+      window.removeEventListener('tms:task-reschedule-changed', refreshRescheduleData);
+      window.removeEventListener('pageshow', onReturn);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [canLoadCompanyData, role, refreshRescheduleData]);
+
+  function rescheduleChanged() {
+    refreshRescheduleData();
+    if (supervisor) void refreshHierarchy();
+    window.dispatchEvent(new Event('tms:task-reschedule-mutated'));
+  }
+
+  useEffect(() => {
+    if (!employee || !canLoadCompanyData) return;
+    const refreshReporting = () => {
+      setReplyRevision((value) => value + 1);
+      setRefreshAttempt((attempt) => attempt + 1);
+      setDetailAttempt((attempt) => attempt + 1);
+      void refreshDaily();
+      void refreshHierarchy();
+    };
+    window.addEventListener('tms:task-reporting-changed', refreshReporting);
+    return () => window.removeEventListener('tms:task-reporting-changed', refreshReporting);
+  }, [canLoadCompanyData, employee, refreshDaily, refreshHierarchy]);
 
   useEffect(() => {
     if (!canLoadCompanyData || employee || !role) return;
@@ -454,8 +571,27 @@ function TasksList() {
     return () => controller.abort();
   }, [activeCompanies, allCompanies, canLoadCompanyData, organizationAttempt, scopeKey]);
 
+  useEffect(() => {
+    if (!employeeScope || !companyId || !canLoadCompanyData) return;
+    const request = new AbortController();
+    void api<{ id: string; name: string }[]>('/tasks/report-people', {
+      signal: request.signal, headers: { 'x-company-id': companyId },
+    }).then((people) => {
+      if (request.signal.aborted) return;
+      setReportPeopleResult({ scopeKey: employeeScope, people });
+      setEmployeeFilter((current) => current?.scope === employeeScope && current.reportPersonId &&
+        !people.some(({ id }) => id === current.reportPersonId) ? { ...current, reportPersonId: '' } : current);
+    }, () => {
+      if (!request.signal.aborted) setReportPeopleResult((previous) => ({
+        scopeKey: employeeScope, people: previous?.scopeKey === employeeScope ? previous.people : undefined,
+        error: 'Could not load report names.',
+      }));
+    });
+    return () => request.abort();
+  }, [canLoadCompanyData, companyId, employeeScope, refreshAttempt]);
+
   const load = useCallback(async () => {
-    if (!canLoadCompanyData || !role || waitingForLinkedView) return;
+    if (freezeView || !canLoadCompanyData || !role || waitingForLinkedView) return;
     const request = requests.begin();
     setBusy(true);
     setError('');
@@ -465,14 +601,16 @@ function TasksList() {
       query.set('perPage', String(requestSize));
     }
     if (searchKey) query.set('search', searchKey);
-    if (todayOnly) query.set('dueDate', todayInIndia());
     for (const [key, value] of Object.entries(filters)) {
       if (key !== 'shopId' && value && (key !== 'datePeriod' || value.length >= 4)) query.set(key, value);
     }
     if (shopId) query.set('shopId', shopId);
     if (supervisor && scope !== 'all') query.set('work', scope);
-    if (employee) query.set('employeeTab', currentView);
-    else if (currentView === 'active') query.set('openOnly', 'true');
+    if (employee) {
+      query.set('employeeTab', currentView);
+      if (workType !== 'all') query.set('workType', workType);
+      if (reportPersonId) query.set('reportPersonId', reportPersonId);
+    } else if (currentView === 'active') query.set('openOnly', 'true');
     else query.set('status', 'COMPLETED');
     try {
       const path = '/tasks' + (query.size ? '?' + query : '');
@@ -502,12 +640,12 @@ function TasksList() {
     } finally {
       if (request.isCurrent()) setBusy(false);
     }
-  }, [activeCompanies, allCompanies, canLoadCompanyData, companyId, currentView, employee, filters, requestPage, requestSize, requests, role, scope, scopeKey, searchKey, shopId, supervisor, todayOnly, waitingForLinkedView]);
+  }, [activeCompanies, allCompanies, canLoadCompanyData, companyId, currentView, employee, filters, freezeView, reportPersonId, requestPage, requestSize, requests, role, scope, scopeKey, searchKey, shopId, supervisor, waitingForLinkedView, workType]);
 
   useEffect(() => {
     const delay = window.setTimeout(() => void load(), searchKey ? 250 : 0);
     return () => { window.clearTimeout(delay); requests.cancel(); };
-  }, [load, refreshAttempt, requests, searchKey, dailyLocalDate, dailySubmissionStatus, employeeReviewRevision, lateForwardedRevision]);
+  }, [load, refreshAttempt, requests, searchKey, dailyLocalDate, dailySubmissionStatus, employeeReviewRevision, lateForwardedRevision, reportingDayRevision]);
 
   useEffect(() => {
     if (!canLoadCompanyData || !targetId || !role) return;
@@ -519,10 +657,19 @@ function TasksList() {
         : [companyId];
       for (const id of candidates) {
         try {
-          return await api<Task>(path, {
+          const headers = id ? { 'x-company-id': id } : undefined;
+          const detail = await api<Task>(path, {
             signal: request.signal,
-            headers: id ? { 'x-company-id': id } : undefined,
+            headers,
           });
+          if (!employee || !detail.ownAssignmentStatus || !detail.reportingAssignments?.length || detail.hierarchyCompleted) return detail;
+          // A detail response carries both kinds of work. The tab list is authoritative
+          // about which own assignment belongs here, including after an Admin handoff.
+          const view = urlView ?? (detail.reportingAssignments.some((entry) => reportingInView(entry, 'active'))
+            ? 'active' : taskListView(detail, true));
+          const params = new URLSearchParams({ search: detail.referenceId, employeeTab: view });
+          const matches = await api<Task[]>('/tasks?' + params, { signal: request.signal, headers });
+          return matches.find((task) => task.id === detail.id);
         } catch (failure) {
           if (!allCompanies || request.signal.aborted || !(failure instanceof ApiError) || failure.status !== 404) throw failure;
         }
@@ -540,7 +687,7 @@ function TasksList() {
       unavailable,
     );
     return request.cancel;
-  }, [activeCompanies, allCompanies, canLoadCompanyData, companyId, detailAttempt, detailRequests, role, scopeKey, targetId, workspaceCompanyId, dailyLocalDate, dailySubmissionStatus, employeeReviewRevision, lateForwardedRevision]);
+  }, [activeCompanies, allCompanies, canLoadCompanyData, companyId, detailAttempt, detailRequests, role, scopeKey, targetId, workspaceCompanyId, dailyLocalDate, dailySubmissionStatus, employeeReviewRevision, lateForwardedRevision, reportingDayRevision, employee, urlView]);
 
   useEffect(() => {
     if (!linkedId) return;
@@ -549,12 +696,14 @@ function TasksList() {
   }, [linkedId]);
 
   function updateFilter(key: keyof typeof initialFilters, value: string) {
+    if (linkedRequestId) clearLinkedRequest();
     setFilters((current) => ({ ...current, [key]: value }));
     setFilterNotice('');
     setPage(1);
   }
 
   function changeAssigneeFilter(value: string) {
+    if (linkedRequestId) clearLinkedRequest();
     const temporary = value.startsWith(temporaryAssigneePrefix);
     setFilters((current) => ({
       ...current,
@@ -584,21 +733,33 @@ function TasksList() {
     if (id === 'all') params.delete('company');
     else params.set('company', id);
     params.delete('taskId');
+    params.delete('requestId');
     window.history.replaceState(null, '', '/tasks' + (params.size ? '?' + params : ''));
   }
 
   function changeView(next: TaskView) {
-    if (next === currentView && !waitingForLinkedView) return;
+    if (next === selectedView && !waitingForLinkedView) return;
     const params = new URLSearchParams(searchParams.toString());
     params.set('view', next);
+    params.delete('requestId');
+    if (next === 'freeze') params.delete('taskId');
     resetPendingResults();
     setPage(1);
     setActiveQuickUpdateId(undefined);
+    setRescheduleTarget(undefined);
     setUpdateNotice('');
     window.history.pushState(null, '', '?' + params);
   }
 
+  function clearLinkedRequest() {
+    const params = new URLSearchParams(searchParams.toString());
+    params.delete('requestId');
+    if (companyMismatch) params.delete('company');
+    window.history.replaceState(null, '', '/tasks?' + params);
+  }
+
   function changeShop(id: string) {
+    if (linkedRequestId) clearLinkedRequest();
     const departmentShop = placements.find(({ id }) => id === filters.departmentId)?.shopId;
     const shopOrganization = id && companyOrganizations?.find(({ data }) => data?.subcategories.some((shop) => shop.id === id))?.data;
     const clearDepartment = Boolean(id && (
@@ -614,11 +775,20 @@ function TasksList() {
   }
 
   function clearFilters() {
-    if (shopId) resetPendingResults();
+    if (linkedRequestId) clearLinkedRequest();
+    if (shopId || workType !== 'all') resetPendingResults();
+    setEmployeeFilter(undefined);
     setSearch('');
-    setDueTodaySelected(false);
     setFilters(initialFilters);
     setFilterNotice('');
+    setPage(1);
+  }
+
+  function changeEmployeeFilter(next: EmployeeWorkType, personId = '') {
+    if (linkedRequestId) clearLinkedRequest();
+    resetPendingResults();
+    setActiveQuickUpdateId(undefined);
+    setEmployeeFilter({ scope: employeeScope, workType: next, reportPersonId: personId });
     setPage(1);
   }
 
@@ -627,17 +797,51 @@ function TasksList() {
   const selectedAssignee = filters.temporaryEmployeeId ? temporaryAssigneePrefix + filters.temporaryEmployeeId : filters.assignee;
   const pageOffset = tasks ? (tasks.page - 1) * tasks.perPage : 0;
   const rows = (tasks?.items ?? [])
-    .map((task) => linked?.id === task.id ? linked : task)
-    .filter((task) => (!companyId || task.companyId === companyId) && (!employee || !task.hierarchyCompleted) &&
-      taskListView(task, employee) === currentView)
+    .map((task) => linked?.id === task.id && !(employee && linked.reportingAssignments?.length) ? linked : task)
+    .filter((task) => (!companyId || task.companyId === companyId) &&
+      (employee ? employeeTaskInView(task, currentView, workType, reportPersonId) : taskListView(task, false) === currentView))
     .map((task, index) => ({ task, number: pageOffset + index + 1 }));
   const linkedOnPage = rows.some(({ task }) => task.id === linkedId);
+  const employeeActive = employee && selectedView === 'active' && canLoadCompanyData;
+  const visibleEmployeeTasks = employeeActive ? [...rows.map(({ task }) => task), ...(visibleLink && !linkedOnPage ? [visibleLink] : [])] : [];
+  const replyScope = employeeActive && companyId && viewer && visibleEmployeeTasks.some((task) => task.ownAssignmentId || task.reportingAssignments?.length)
+    ? JSON.stringify([companyId, viewer.id]) : undefined;
+  const [returned, setReturned] = useState<{ scope: string; assignments: Map<string, FreezeRequest>; error?: boolean }>();
+  const replyReads = useLatestRequest();
+  useEffect(() => {
+    if (!replyScope || !companyId) return;
+    const request = replyReads.begin();
+    void collectRequests((id, query) => api<PaginatedResponse<FreezeRequest>>('/tasks/reschedule-requests?' + query, {
+      headers: { 'x-company-id': id }, signal: request.signal,
+    }), companyId, 'history', 'RETURNED_TO_EMPLOYEE').then((history) => {
+      if (request.isCurrent()) setReturned({ scope: replyScope, assignments: latestAssignmentReplies(history) });
+    }, () => {
+      if (request.isCurrent()) setReturned((prior) => ({ scope: replyScope, error: true,
+        assignments: prior?.scope === replyScope ? prior.assignments : new Map() }));
+    });
+    return request.cancel;
+  }, [companyId, replyScope, replyReads, replyRevision]);
+  const replies = returned && returned.scope === replyScope ? returned : undefined;
+  const visibleReplies = visibleEmployeeTasks.flatMap((task) =>
+    [task.ownAssignmentId, ...(task.reportingAssignments ?? []).map((a) => a.assignmentId)].flatMap((id) => {
+      const reply = id ? replies?.assignments.get(id) : undefined;
+      return reply?.taskId === task.id ? [reply] : [];
+    }));
+  const senderName = useRescheduleNames(visibleReplies, viewer?.id, false, visibleEmployeeTasks);
+  function returnNote(task: Task, assignmentId?: string | null): ReturnNote | undefined {
+    const reply = assignmentId ? replies?.assignments.get(assignmentId) : undefined;
+    if (reply?.taskId !== task.id || !reply.supervisorRepliedAt || !reply.supervisorMessage) return;
+    return { message: reply.supervisorMessage, repliedAt: reply.supervisorRepliedAt, name: senderName(reply, 'supervisor') };
+  }
   const visibleAdminTasks = admin ? [...rows.map(({ task }) => task), ...(visibleLink && !linkedOnPage ? [visibleLink] : [])] : [];
   const adminReviews = useAdminTaskReviews(adminCompanyIds, viewer?.id, visibleAdminTasks,
     JSON.stringify([scopeKey, currentView, page, perPage, searchKey, filters, shopId]),
     refreshTaskDetails, () => taskSearch.current?.focus({ preventScroll: true }));
   const total = tasks?.total ?? 0;
-  const filtered = todayOnly || searchKey || Object.values(filters).some(Boolean);
+  const filtered = Boolean(searchKey) || (!freezeView && workType !== 'all') || Object.values(filters).some(Boolean);
+  const clearFilterButton = filtered && (
+    <button type="button" className="overview-text-action" onClick={clearFilters}>Clear filters</button>
+  );
 
   if (forwardingTask && (forwardingTask.companyId !== companyId || !supervisor)) {
     setForwardingTask(undefined);
@@ -645,14 +849,20 @@ function TasksList() {
 
   function canQuickUpdate(task: Task, temporaryAssignmentId?: string) {
     if (companyId && task.companyId !== companyId) return false;
+    if (employee && temporaryAssignmentId) {
+      const report = task.reportingAssignments?.find((item) => item.assignmentId === temporaryAssignmentId);
+      return Boolean(report && !employeeDaily.submitting && !employeeDaily.loadError &&
+        canUpdateReport(report, currentView, dailySubmissionStatus, editableReporting));
+    }
     if (temporaryAssignmentId) return supervisor && Boolean(task.temporaryEmployees?.some(
       ({ assignmentId, canRecordProgress }) => assignmentId === temporaryAssignmentId && canRecordProgress === true,
     ));
-    if (currentView !== 'active') return false;
-    const completedToday = employee && task.status === 'COMPLETED' && task.awaitingDailySubmission === true &&
+    if (currentView !== 'active' || (employee && (task.ownAssignmentFrozen || task.ownAssignmentInTab === false || task.ownAssignmentStatus === null))) return false;
+    const ownStatus = task.ownAssignmentStatus ?? task.status;
+    const completedToday = employee && ownStatus === 'COMPLETED' && task.awaitingDailySubmission === true &&
       viewer?.roles.length === 1 && task.assignedEmployeeIds.includes(viewer.id);
     return (!employee || dailySubmissionStatus === 'NOT_SUBMITTED' || editableSubmittedTaskIds.has(task.id)) &&
-      (taskWorkflow(task, viewer).canProgress || completedToday);
+      (taskWorkflow({ ...task, status: employee ? ownStatus : task.status }, viewer).canProgress || completedToday);
   }
 
   async function saveQuickUpdate(task: Task, submission: QuickUpdateSubmission, temporaryAssignmentId?: string) {
@@ -663,12 +873,22 @@ function TasksList() {
         ? await saveTemporaryTaskProgress(task, temporaryAssignmentId, submission)
         : await saveTaskProgress(task, submission);
     } catch (failure) {
-      if (employee && failure instanceof ApiError && failure.status === 409) void employeeDaily.refresh();
+      if (employee && failure instanceof ApiError) {
+        if (temporaryAssignmentId && [403, 404, 409].includes(failure.status)) {
+          refreshTaskDetails();
+          void refreshHierarchy();
+          void refreshDaily();
+          if (failure.status !== 409) {
+            setUpdateNotice('This report is no longer yours.');
+            setActiveQuickUpdateId(undefined);
+          }
+        } else if (failure.status === 409) void refreshDaily();
+      }
       throw failure;
     }
     if (employee) void employeeDaily.refresh();
-    if (supervisor && !temporaryAssignmentId) void refreshHierarchy();
-    updateTask(updated);
+    if (supervisor) void refreshHierarchy();
+    if (!employee || !updated.reportingAssignments?.length) updateTask(updated);
     refreshTaskDetails();
     setActiveQuickUpdateId((current) => current === (temporaryAssignmentId ?? task.id) ? undefined : current);
     if (employee) {
@@ -713,6 +933,7 @@ function TasksList() {
   function closeForwarding() {
     const origin = forwardTrigger.current;
     setForwardingTask(undefined);
+    setEditingForwardId(undefined);
     requestAnimationFrame(() => {
       const focusTarget = origin?.button.isConnected ? origin.button
         : origin?.taskLink?.isConnected ? origin.taskLink : taskSearch.current;
@@ -724,6 +945,12 @@ function TasksList() {
     const trigger = deleteTrigger.current;
     setDeletingTask(undefined);
     requestAnimationFrame(() => (trigger?.isConnected ? trigger : taskSearch.current)?.focus({ preventScroll: true }));
+  }
+
+  function closeReschedule() {
+    const trigger = rescheduleTrigger.current;
+    setRescheduleTarget(undefined);
+    requestAnimationFrame(() => (trigger?.isConnected ? trigger : document.getElementById('tasks-tab-active'))?.focus({ preventScroll: true }));
   }
 
   function removeDeletedTask(deleted: Task) {
@@ -753,21 +980,13 @@ function TasksList() {
   }
 
   function row(task: Task, serialNumber?: number, isLinked = false) {
-    const path = '/tasks/' + encodeURIComponent(task.id) + '/edit' +
+    const reports = employee && workType !== 'tasks' ? (task.reportingAssignments ?? []).filter((entry) =>
+      reportingInView(entry, currentView, reportPersonId)) : [];
+    const path = reports.length ? '/tasks?' + new URLSearchParams({ taskId: task.id, view: currentView }) : '/tasks/' + encodeURIComponent(task.id) + '/edit' +
       (admin ? '?company=' + encodeURIComponent(task.companyId) + (companyId ? '&list=company' : '') : '');
     const workflow = taskWorkflow(task, viewer);
-    const ownTask = employee && task.companyId === companyId;
-    const review = ownTask ? employeeReviews.get(task.id) : undefined;
-    const dailyUpdate = ownTask ? latestEmployeeUpdates.get(task.id) : undefined;
-    const published = review?.latest;
-    const latestUpdate: TaskUpdatePreview | undefined = published &&
-      (!dailyUpdate || Date.parse(published.recordedAt) > Date.parse(dailyUpdate.recordedAt))
-      ? { updateId: published.progressUpdateId, status: published.progressKind, recordedAt: published.recordedAt,
-        note: published.note, hasPhoto: published.hasPhoto }
-      : dailyUpdate;
-    const publishedPreview = published && published.progressUpdateId === latestUpdate?.updateId ? published : undefined;
-    const rejection = review?.rejection && employeeNeedsFreshUpdate(review.rejection, published?.recordedAt)
-      ? review.rejection : undefined;
+    const ownTask = employee && workType !== 'reports' && task.companyId === companyId && !task.ownAssignmentFrozen && task.ownAssignmentInTab !== false && task.ownAssignmentStatus !== null;
+    const reportOnly = reports.length > 0 && !ownTask;
     const status = employee
       ? { IN_PROGRESS: 'In Progress', COMPLETED: 'Done' }[task.status]
       : taskStatusLabels[task.status];
@@ -808,27 +1027,32 @@ function TasksList() {
         <span className="sr-only">Serial number </span>{updateLayout ? null : <span aria-hidden="true">#</span>}{serialNumber}
       </span>
     ) : null;
-    const forwardAction = workflow.canForward ? (
-      <button type="button" aria-label={`Forward ${task.title}`} title="Forward task" aria-haspopup="dialog"
-        className={`${styles.taskForwardAction} workspace-icon-button min-h-11 min-w-11 shrink-0`} onClick={(event) => {
+    const forwardButton = (label: string, assignmentId?: string) => (
+      <button key={assignmentId} type="button" aria-label={label} title={assignmentId ? label : 'Forward task'} aria-haspopup="dialog"
+        className="workspace-icon-button min-h-11 min-w-11 shrink-0" onClick={(event) => {
           const button = event.currentTarget;
           forwardTrigger.current = { button, taskLink: button.closest('li')?.querySelector('h2 a') ?? null };
+          setEditingForwardId(assignmentId);
           setForwardingTask(task);
         }}>
         <ArrowUturnRightIcon aria-hidden="true" className="size-5" />
       </button>
-    ) : null;
-    const forwardInTask = !mobileUpdateLayout && forwardAction;
-    const taskSerial = (
+    );
+    const editableCollectorAssignments = supervisor ? task.temporaryEmployees?.filter(({ assignmentId, reporting }) =>
+      reporting?.submitted === false && task.forwardedTemporaryAssignments?.some((item) => item.assignmentId === assignmentId)) : undefined;
+    const hasForwardAction = workflow.canForward || Boolean(editableCollectorAssignments?.length);
+    const renderTaskSerial = (calendar?: ReactNode, showHeading = true, report?: ReportingAssignment) => (
       <div className={styles.taskSerial}>
-        {serial}
-        {teamMember && viewer && task.assignedEmployeeIds.includes(viewer.id) ? (
-          <button type="button" aria-label={`Assistance for ${task.title}`} title="Assistance" aria-haspopup="dialog"
-            className={`${styles.taskAssistanceAction} workspace-icon-button shrink-0`} onClick={() => setAssistanceTaskId(task.id)}>
+        {showHeading ? serial : null}
+        {mobile ? calendar : null}
+        {teamMember && viewer && (report || task.assignedEmployeeIds.includes(viewer.id)) ? (
+          <button type="button" aria-label={report ? `Assistance for report from ${report.temporaryEmployeeName}` : `Assistance for ${task.title}`}
+            title="Assistance" aria-haspopup="dialog" className={`${styles.taskAssistanceAction} workspace-icon-button shrink-0`}
+            onClick={() => setAssistanceTarget({ taskId: task.id, reportingAssignmentId: report?.assignmentId })}>
             <WorkspaceIcon name="messages-square" className="size-4" />
           </button>
         ) : null}
-        {mobileUpdateLayout ? <>{forwardAction}{detailAction}{deleteAction}</> : null}
+        {mobileUpdateLayout ? <>{detailAction}{deleteAction}</> : null}
       </div>
     );
     const statusBadge = showForwardedStatus ? (
@@ -838,55 +1062,81 @@ function TasksList() {
         <span className="sr-only">Status </span>{status}
       </span>
     );
-    const due = (
+    const dueDate = (deadline: string | null) => (
       <p className={styles.taskDue}>
         <WorkspaceIcon name="calendar-days" className="size-4 shrink-0" />
-        {task.dueDate ? (
+        {deadline ? (
           <>
             <span className="sr-only">Due </span>
-            <time dateTime={task.dueDate}>{formatDateInIndia(task.dueDate)}</time>
+            <time dateTime={deadline}>{formatDateInIndia(deadline)}</time>
           </>
         ) : 'No deadline'}
       </p>
     );
+    const due = dueDate(task.dueDate);
+    function requestAction(assignmentId: string | null | undefined, eligible?: boolean, assigneeName?: string) {
+      if (currentView !== 'active' || !eligible || !assignmentId || !viewer || !teamMember || task.companyId !== companyId) return null;
+      return <button key={assignmentId} type="button" className={`workspace-icon-button ${styles.rescheduleCalendar}`}
+        title={supervisor && assigneeName ? `Request Reschedule for ${assigneeName}` : 'Request Reschedule'} aria-haspopup="dialog"
+        aria-label={'Request Reschedule for ' + (assigneeName || task.title)}
+        onClick={(event) => {
+          rescheduleTrigger.current = event.currentTarget;
+          setRescheduleTarget({ taskId: task.id, companyId: task.companyId, assignmentId, title: task.title, assigneeName, viewerId: viewer.id });
+        }}><WorkspaceIcon name="calendar-days" className="size-4" /></button>;
+    }
     const important = task.isImportant === true;
-    const metadata = (
-      <div className={styles.taskMeta}>
-        {important ? <span className={styles.taskImportant}>Important</span> : null}
-        {statusBadge}
-        {due}
+    const taskHeading = (
+      <h2 className="text-base font-semibold [overflow-wrap:anywhere]">
+        <Link href={path} className="hover:text-[var(--workspace-primary)]">{task.title}</Link>
+      </h2>
+    );
+    const metadata = (reportName?: string, showTaskBadges = true, deadline = task.dueDate) => (
+      <div className={reportName === undefined ? styles.taskMeta : styles.reportMeta}>
+        {showTaskBadges && important ? <span className={styles.taskImportant}>Important</span> : null}
+        {showTaskBadges && (hideStatusBadge ? <span className="sr-only">Status {status}</span> : statusBadge)}
+        {dueDate(deadline)}
+        {reportName !== undefined && (
+          <span className={styles.reportIdentity}>
+            <span className={styles.reportBadge}>Report</span>
+            <span className="min-w-0 text-sm [overflow-wrap:anywhere]">{reportName}</span>
+          </span>
+        )}
       </div>
     );
-    const renderContents = (quickUpdateActions?: ReactNode) => (
-      <>
+    function renderTaskRow(quickUpdateActions?: ReactNode) {
+      const calendar = ownTask ? requestAction(task.ownAssignmentId, task.canRequestReschedule) : null;
+      const supervisorCalendars = supervisor ? task.temporaryEmployees?.map(({ assignmentId, name, canRequestReschedule, frozen }) =>
+        requestAction(assignmentId, canRequestReschedule && !frozen, name)).filter((button) => button !== null) : undefined;
+      const showTitleActions = hasForwardAction || (!mobile && Boolean(supervisorCalendars?.length));
+      return (
         <div className={styles.taskRow} data-employee={employee} data-supervisor={supervisor} data-update-layout={updateLayout} data-quick-update={Boolean(quickUpdateActions)}>
           {!employee && !updateLayout ? (
             <div className={styles.taskSideActions}>
-              {taskSerial}
+              {renderTaskSerial()}
               {detailAction ? <div className={styles.taskDetailAction}>{detailAction}</div> : null}
             </div>
-          ) : taskSerial}
-          <div className={forwardInTask ? `${styles.taskTitle} ${styles.taskTitleWithForward}` : styles.taskTitle}>
-            <h2 className="text-base font-semibold [overflow-wrap:anywhere]">
-              <Link href={path} className="hover:text-[var(--workspace-primary)]">{task.title}</Link>
-            </h2>
+          ) : renderTaskSerial(supervisor ? supervisorCalendars : calendar)}
+          <div className={showTitleActions ? `${styles.taskTitle} ${styles.taskTitleWithForward}` : styles.taskTitle}>
+            {taskHeading}
+            {showTitleActions ? (
+              <div className={styles.taskForwardActions}>
+                {workflow.canForward ? forwardButton(`Forward ${task.title}`) : null}
+                {editableCollectorAssignments?.map(({ assignmentId, name }) => forwardButton(`Change report collector for ${name}`, assignmentId))}
+                {mobile ? null : supervisorCalendars}
+              </div>
+            ) : null}
             {updateLayout ? (
               <div className={styles.supervisorTaskMeta}>
+                {supervisor && currentView === 'done' && task.status === 'COMPLETED' ? statusBadge : null}
                 {important ? <span className={styles.taskImportant}>Important</span> : null}
                 <TaskForwardedBadge visible={workflow.showForwarded || adminForwarded} />
                 {due}
               </div>
-            ) : (
-              <>
-                {hideStatusBadge ? <span className="sr-only">Status {status}</span> : null}
-                {metadata}
-              </>
-            )}
-            {latestUpdate ? (
-              <TaskLatestUpdate key={latestUpdate.updateId} update={latestUpdate} taskTitle={task.title} mobile={mobile}
-                submitted={Boolean(publishedPreview)} photo={publishedPreview?.hasPhoto
-                  ? { itemId: publishedPreview.id, readPhoto: hierarchy.readPhoto } : undefined} />
-            ) : null}
+            ) : metadata()}
+            {ownTask ? <EmployeeEvidence dailyUpdate={latestEmployeeUpdates.get(task.id)} review={employeeReviews.get(task.id)}
+              returnNote={returnNote(task, task.ownAssignmentId)}
+              title={task.title} mobile={mobile} dayLocked={dailySubmissionStatus === 'SUBMITTED' && !editableSubmittedTaskIds.has(task.id)}
+              readPhoto={hierarchy.readPhoto} /> : null}
             {supervisor ? task.temporaryEmployees?.map(({ name, latestProgress }) => latestProgress ? (
               <TaskLatestUpdate key={latestProgress.updateId} update={latestProgress} taskTitle={task.title} mobile={mobile}
                 assigneeName={name} photo={latestProgress.hasPhoto ? {
@@ -895,11 +1145,7 @@ function TasksList() {
                     { headers: { 'x-company-id': task.companyId }, signal }),
                 } : undefined} />
             ) : null) : null}
-            {rejection ? (
-              <EmployeeTaskRejection event={rejection} dayLocked={dailySubmissionStatus === 'SUBMITTED' && !editableSubmittedTaskIds.has(task.id)}
-                needsFreshUpdate={employeeNeedsFreshUpdate(rejection, latestUpdate?.recordedAt)} />
-            ) : null}
-            {forwardInTask}
+            {mobile ? null : calendar}
           </div>
           {updateLayout ? (
             <>
@@ -921,7 +1167,7 @@ function TasksList() {
                     ) : null}
                     {task.temporaryEmployees?.map(({ assignmentId, name }) => (
                       <div className={styles.supervisorQuickUpdate} key={assignmentId}>
-                        <p data-update-assignee className="text-sm font-medium">{name} <TemporaryEmployeeBadge /></p>
+                        <p data-update-assignee className="min-w-0 justify-self-center text-center text-sm font-medium [overflow-wrap:anywhere]">{name} <TemporaryEmployeeBadge /></p>
                         {canQuickUpdate(task, assignmentId) ? (
                           <TaskQuickUpdate taskTitle={name} requireDoneNote
                             active={activeQuickUpdateId === assignmentId}
@@ -948,10 +1194,45 @@ function TasksList() {
             </div>
           ) : null}
         </div>
-        {assistanceTaskId === task.id ? <TaskAssistance key={task.id} taskId={task.id} title={task.title}
-          companyId={task.companyId} onClose={() => setAssistanceTaskId(undefined)} /> : null}
+      );
+    }
+    const assistanceReport = reports.find((report) => report.assignmentId === assistanceTarget?.reportingAssignmentId);
+    const renderContents = (quickUpdateActions?: ReactNode) => (
+      <>
+        {reportOnly ? null : renderTaskRow(quickUpdateActions)}
+        {reports.map((report, index) => {
+          const showTaskHeading = reportOnly && index === 0;
+          const calendar = requestAction(report.assignmentId, report.canRequestReschedule, report.temporaryEmployeeName);
+          return (
+            <div className={styles.taskRow} data-employee="true" data-quick-update={canQuickUpdate(task, report.assignmentId)}
+              key={`${report.assignmentId}:${report.revision}`} role="group" aria-label={`Report for ${report.temporaryEmployeeName}`}>
+              {renderTaskSerial(calendar, showTaskHeading, report)}
+              <div className={styles.taskTitle}>
+                {showTaskHeading ? taskHeading : null}
+                {metadata(report.temporaryEmployeeName, showTaskHeading, report.dueDate === undefined ? task.dueDate : report.dueDate)}
+                <EmployeeEvidence reporting dailyUpdate={latestReportingUpdates.get(report.assignmentId)} review={reportingReviews.get(report.assignmentId)}
+                  returnNote={returnNote(task, report.assignmentId)}
+                  title={report.temporaryEmployeeName} mobile={mobile} readPhoto={hierarchy.readPhoto}
+                  dayLocked={dailySubmissionStatus === 'SUBMITTED' && !editableReporting?.includes(report.assignmentId)} />
+                {mobile ? null : calendar}
+              </div>
+              <div className={`${styles.rowAction} flex flex-wrap items-center gap-1`}>
+                  {canQuickUpdate(task, report.assignmentId) ? <TaskQuickUpdate taskTitle={report.temporaryEmployeeName} requireDoneNote active={activeQuickUpdateId === report.assignmentId}
+                    onActivate={() => setActiveQuickUpdateId(report.assignmentId)} onCancel={() => setActiveQuickUpdateId(undefined)}
+                    onSave={(submission) => saveQuickUpdate(task, submission, report.assignmentId)}>
+                    {(actions) => actions}
+                  </TaskQuickUpdate> : null}
+              </div>
+            </div>
+          );
+        })}
+        {assistanceTarget?.taskId === task.id && (!assistanceTarget.reportingAssignmentId || assistanceReport) ? (
+          <TaskAssistance key={assistanceReport?.assignmentId ?? task.id} taskId={task.id} title={task.title}
+            report={assistanceReport} companyId={task.companyId} onClose={() => setAssistanceTarget(undefined)} />
+        ) : null}
         {employee && isLinked ? (
-          <EmployeeTaskDetails task={task} shop={taskShopLabel(taskOrganization, task.shopId)} revision={refreshAttempt} />
+          <EmployeeTaskDetails task={task} shop={taskShopLabel(taskOrganization, task.shopId)} revision={refreshAttempt}
+            showHistories={task.ownAssignmentStatus !== null} />
         ) : null}
       </>
     );
@@ -964,7 +1245,7 @@ function TasksList() {
         tabIndex={isLinked ? -1 : undefined}
         className={styles.taskItem + (isLinked ? ' ring-2 ring-inset ring-[var(--workspace-primary)]' : '')}
       >
-        {canQuickUpdate(task) ? (
+        {!reportOnly && canQuickUpdate(task) ? (
           <TaskQuickUpdate
             taskTitle={task.title}
             requireDoneNote
@@ -996,58 +1277,67 @@ function TasksList() {
             <>
               <section aria-label="Task search and filters" className="workspace-panel overflow-hidden">
                 <div className={styles.toolbar}>
-                  <div className={styles.views} role="tablist" aria-label="Task status">
-                    {taskViews.map(([key, label]) => (
-                      <button type="button" role="tab" key={key} id={'tasks-tab-' + key}
-                        aria-selected={currentView === key} aria-controls="task-view-panel" tabIndex={currentView === key ? 0 : -1}
-                        onClick={() => changeView(key)}
-                        onKeyDown={(event) => {
-                          if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-                          event.preventDefault();
-                          const next = event.key === 'Home' ? 'active' : event.key === 'End' ? 'done' : key === 'active' ? 'done' : 'active';
-                          changeView(next);
-                          document.getElementById('tasks-tab-' + next)?.focus();
-                        }}>
-                        {label}
-                      </button>
-                    ))}
-                  </div>
-                  <div className="ml-auto flex items-center gap-2">
-                    <button type="button" className="overview-outline-action workspace-compact-action" title="Refresh tasks" disabled={busy} onClick={() => {
+                  <div className={styles.viewControls}>
+                    <div className={styles.views} role="tablist" aria-label="Task status">
+                      {taskViews.map(([key, label], index) => (
+                        <button type="button" role="tab" key={key} id={'tasks-tab-' + key}
+                          aria-selected={selectedView === key} aria-controls="task-view-panel" tabIndex={selectedView === key ? 0 : -1}
+                          onClick={() => changeView(key)}
+                          onKeyDown={(event) => {
+                            if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                            event.preventDefault();
+                            const offset = event.key === 'ArrowLeft' ? -1 : 1;
+                            const next = event.key === 'Home' ? 'active' : event.key === 'End' ? 'freeze'
+                              : taskViews[(index + offset + taskViews.length) % taskViews.length][0];
+                            changeView(next);
+                            document.getElementById('tasks-tab-' + next)?.focus();
+                          }}>
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <button type="button" className="overview-outline-action workspace-compact-action" title="Refresh tasks" disabled={!freezeView && busy} onClick={() => {
+                      if (freezeView) { refreshRescheduleData(); return; }
                       void load();
+                      if (replyScope) setReplyRevision((value) => value + 1);
                       if (employee) void employeeDaily.refresh();
                       if (hierarchyCompanyId) void refreshHierarchy();
                       if (admin) void adminReviews.refresh();
                     }}>
-                      <ArrowPathIcon aria-hidden="true" className={'size-4 ' + (busy ? 'motion-safe:animate-spin' : '')} />
+                      <ArrowPathIcon aria-hidden="true" className={'size-4 ' + (!freezeView && busy ? 'motion-safe:animate-spin' : '')} />
                       <span className="sr-only lg:not-sr-only">Refresh</span>
                     </button>
-                    {!employee ? (
-                      <Link href={'/tasks/new' + (admin && companyId ? '?company=' + encodeURIComponent(companyId) + '&list=company' : '')} className="workspace-primary workspace-compact-action" title="Assign task">
-                        <PlusIcon aria-hidden="true" className="size-5" />
-                        <span className="sr-only lg:not-sr-only">Assign task</span>
-                      </Link>
-                    ) : null}
                   </div>
-                  {supervisor && companyId ? <SupervisorDailyReport reviews={supervisorReviews} /> : null}
+                  {!employee ? (
+                    <Link href={'/tasks/new' + (admin && companyId ? '?company=' + encodeURIComponent(companyId) + '&list=company' : '')} className="workspace-primary workspace-compact-action" title="Assign task">
+                      <PlusIcon aria-hidden="true" className="size-5" />
+                      <span className="sr-only lg:not-sr-only">Assign task</span>
+                    </Link>
+                  ) : null}
+                  {!freezeView && supervisor && companyId ? <SupervisorDailyReport reviews={supervisorReviews} /> : null}
                 </div>
-                {employee ? <EmployeeDailyUpdateFeedback controls={employeeDaily} /> : null}
-                {employee && hierarchy.error ? (
+                {!freezeView && employee ? <EmployeeDailyUpdateFeedback controls={employeeDaily} /> : null}
+                {!freezeView && employee && hierarchy.error ? (
                   <div className="flex flex-wrap items-center gap-x-3 px-3 pt-2 sm:px-4">
                     <p role="alert" className="text-sm text-[var(--danger)]">{hierarchy.error}</p>
                     <button type="button" className="overview-outline-action workspace-compact-action" disabled={hierarchy.loading}
                       onClick={() => void refreshHierarchy()}>Retry task reviews</button>
                   </div>
                 ) : null}
-                <div className="space-y-2 p-3 sm:px-4">
-                  <div className={styles.filterBar} data-dense={!employee}>
+                <div className={styles.filterBar + ' p-3 sm:px-4'} data-dense={!employee}>
+                  <div className={styles.filterInputs}>
                     <label className={styles.searchField} data-has-query={search !== '' && !searchDismissed}>
                       <span className="sr-only">Search tasks</span>
                       <span className={styles.searchBox}>
                         <MagnifyingGlassIcon aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-[var(--muted)]" />
                         <input ref={taskSearch} type="search" className={field + ' pl-9'} placeholder="Search tasks or reference ID" value={search}
                           onFocus={() => setSearchDismissed(false)}
-                          onChange={(event) => { setSearch(event.target.value); setSearchDismissed(false); setPage(1); }}
+                          onChange={(event) => {
+                            if (linkedRequestId) clearLinkedRequest();
+                            setSearch(event.target.value);
+                            setSearchDismissed(false);
+                            setPage(1);
+                          }}
                           onKeyDown={(event) => {
                             if (event.key === 'Escape' && search && !searchDismissed && !event.nativeEvent.isComposing) {
                               event.preventDefault();
@@ -1059,15 +1349,9 @@ function TasksList() {
                     <TaskFilterPanel>
                       {(mobile) => (
                         <>
-                          {showDueToday || !mobile || filtered ? (
+                          {!employee && (!mobile || filtered) ? (
                             <div className={styles.filterActions}>
-                              {showDueToday ? (
-                                <button type="button" className="overview-outline-action workspace-compact-action aria-pressed:bg-[var(--workspace-accent-soft)]" title="Due today" aria-pressed={todayOnly} onClick={() => { setDueTodaySelected(!todayOnly); updateFilter('datePeriod', ''); }}>
-                                  <WorkspaceIcon name="calendar-days" className="size-4" />
-                                  <span className={mobile ? undefined : styles.filterActionLabel + ' sr-only lg:not-sr-only'}>Due today</span>
-                                </button>
-                              ) : null}
-                              {!employee && !mobile ? (
+                              {!mobile ? (
                                 <button type="button" className="overview-outline-action workspace-compact-action aria-expanded:bg-[var(--workspace-accent-soft)]" title="Date filters" aria-expanded={showDateFilters} aria-controls="task-date-filters" onClick={() => setShowDateFilters((open) => !open)}>
                                   <AdjustmentsHorizontalIcon aria-hidden="true" className="size-4" />
                                   <span className={styles.filterActionLabel + ' sr-only lg:not-sr-only'}>Date filters</span>
@@ -1076,14 +1360,29 @@ function TasksList() {
                                   ) : null}
                                 </button>
                               ) : null}
-                              {filtered ? (
-                                <button type="button" className="overview-text-action" onClick={clearFilters}>
-                                  Clear filters
-                                </button>
-                              ) : null}
+                              {clearFilterButton}
                             </div>
                           ) : null}
                           <div className={styles.filterFields}>
+                            {employee && !freezeView ? <>
+                              <label className={styles.filter}>
+                                <select className={field} aria-label="Work type" value={workType}
+                                  onChange={(event) => changeEmployeeFilter(event.target.value as EmployeeWorkType)}>
+                                  <option value="all">All</option>
+                                  <option value="tasks">Tasks</option>
+                                  <option value="reports">Reports</option>
+                                </select>
+                              </label>
+                              <label className={styles.filter}>
+                                <select className={field} aria-label="Report employee" value={reportPersonId}
+                                  disabled={workType === 'tasks' || !reportPeople?.people?.length}
+                                  onChange={(event) => changeEmployeeFilter('reports', event.target.value)}>
+                                  <option value="">{!reportPeople ? 'Loading names…' :
+                                    reportPeople.people?.length === 0 ? 'No assigned report employees' : 'All temporary employees'}</option>
+                                  {reportPeople?.people?.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+                                </select>
+                              </label>
+                            </> : null}
                             {!employee ? (
                               <select aria-label="Employee" title="Filter by employee" className={field} value={selectedAssignee}
                                 disabled={!people.length && !temporaryPeople.length} onChange={(event) => changeAssigneeFilter(event.target.value)}>
@@ -1112,7 +1411,7 @@ function TasksList() {
                                   </select>
                               </>
                             ) : null}
-                            {supervisor ? (
+                            {supervisor && !freezeView ? (
                               <select aria-label="Task scope" className={field} value={scope} onChange={(event) => {
                                 setScope(event.target.value as SupervisorScope);
                                 setPage(1);
@@ -1131,7 +1430,14 @@ function TasksList() {
                             <TaskDepartmentField filter organization={departmentStructure} shopId={shopId}
                               departmentId={filters.departmentId} field={field}
                               onDepartment={(departmentId) => updateFilter('departmentId', departmentId)} />
+                            {employee && clearFilterButton}
                           </div>
+                          {employee && !freezeView && reportPeople?.error ? (
+                            <p role="status" className={styles.filterExtra + ' text-sm text-[var(--muted)]'}>
+                              {reportPeople.error}{' '}
+                              <button type="button" className="overview-text-action" onClick={() => setRefreshAttempt((value) => value + 1)}>Retry</button>
+                            </p>
+                          ) : null}
                           {filterNotice ? <p role="status" className={styles.filterExtra + ' text-sm text-[var(--muted)]'}>{filterNotice}</p> : null}
                           {organization.result?.error ? <p role="status" className={styles.filterExtra + ' text-sm text-[var(--muted)]'}>{organization.result.error}{' '}
                             <button type="button" className="overview-text-action" onClick={organization.refresh}>Retry departments</button>
@@ -1150,22 +1456,22 @@ function TasksList() {
                                 </select>
                                 <input aria-label="Date" className={field} value={filters.datePeriod} type={period === 'year' ? 'text' : period === 'day' ? 'date' : 'month'} inputMode={period === 'year' ? 'numeric' : undefined} placeholder={period === 'year' ? 'YYYY' : undefined}
                                   maxLength={period === 'year' ? 4 : undefined}
-                                  onChange={(event) => { setDueTodaySelected(false); updateFilter('datePeriod', event.target.value.replace(period === 'year' ? /\D/g : /\s/g, '')); }} />
+                                  onChange={(event) => updateFilter('datePeriod', event.target.value.replace(period === 'year' ? /\D/g : /\s/g, ''))} />
                               </div>
                             </div>
                           ) : null}
                         </>
                       )}
                     </TaskFilterPanel>
-                    {employee ? (
-                      <div className={styles.dailyUpdateControls}>
-                        <EmployeeDailyUpdate controls={employeeDaily} onSubmitted={() => {
-                          refreshTaskDetails();
-                          void refreshHierarchy();
-                        }} />
-                      </div>
-                    ) : null}
                   </div>
+                  {employee && !freezeView ? (
+                    <div className={styles.dailyUpdateControls}>
+                      <EmployeeDailyUpdate controls={employeeDaily} onSubmitted={() => {
+                        refreshTaskDetails();
+                        void refreshHierarchy();
+                      }} />
+                    </div>
+                  ) : null}
                 </div>
               </section>
 
@@ -1176,8 +1482,22 @@ function TasksList() {
                 </div>
               ) : null}
 
-               <div id="task-view-panel" role="tabpanel" aria-labelledby={'tasks-tab-' + currentView} className="space-y-3">
-               {!employee && updateNotice ? (
+               <div id="task-view-panel" role="tabpanel" aria-labelledby={'tasks-tab-' + selectedView} className="space-y-3">
+               {freezeView && viewer ? (
+                 companyMismatch ? (
+                   <div className="workspace-panel flex flex-wrap items-center gap-2 p-4" role="status">
+                     {companiesLoading ? 'Opening the request’s company…' : companyError || 'This request belongs to another company.'}
+                     {!companiesLoading && linkCompany && !admin ? <button type="button" className="overview-outline-action"
+                       onClick={() => selectCompany(linkCompany.id)}>Open {linkCompany.name}</button> : null}
+                     <button type="button" className="overview-text-action" onClick={clearLinkedRequest}>Show all requests</button>
+                   </div>
+                 ) : <FreezeTasks key={JSON.stringify([scopeKey, viewer.id, linkedRequestId])}
+                   role={role} viewerId={viewer.id} companyIds={freezeCompanyIds} companies={activeCompanies} people={people}
+                   filters={filters} search={searchKey} requestId={linkedRequestId}
+                   revision={refreshAttempt} onChanged={rescheduleChanged} onClearRequest={clearLinkedRequest} />
+               ) : <>
+               {replies?.error ? <p role="status" className="workspace-panel px-3 py-2 text-sm">Could not load reschedule replies. Refresh tasks to try again.</p> : null}
+               {updateNotice ? (
                  <p ref={quickUpdateNotice} role="status" tabIndex={-1}
                    className="workspace-panel px-3 py-2 text-sm font-semibold [overflow-wrap:anywhere]">{updateNotice}</p>
                ) : null}
@@ -1221,14 +1541,25 @@ function TasksList() {
                   <PaginationBar itemLabel="Tasks" busy={busy} page={tasks?.page ?? page} perPage={perPage} total={total} totalPages={Math.max(1, Math.ceil(total / perPage))} onPageChange={setPage} onPerPageChange={(size) => { setPage(1); setPerPage(size); }} />
                 </div>
               ) : null}
+               </>}
                </div>
             </>
           )}
         </div>
       </div>
-      {supervisor && canLoadCompanyData && forwardingTask && forwardingTask.companyId === companyId ? (
-        <TaskForwardDialog key={`${forwardingTask.companyId}:${forwardingTask.id}`} task={forwardingTask}
-          onForwarded={updateForwardedTask} onClose={closeForwarding} />
+      {!freezeView && canLoadCompanyData && rescheduleTarget && rescheduleTarget.companyId === companyId &&
+        rescheduleTarget.viewerId === viewer?.id ? (
+        <RequestRescheduleDialog key={rescheduleTarget.assignmentId} target={rescheduleTarget} onClose={closeReschedule}
+          onConflict={refreshRescheduleData} onCreated={() => {
+            setRescheduleTarget(undefined);
+            rescheduleChanged();
+            setUpdateNotice('Reschedule request submitted. You can follow it in Freeze Tasks.');
+            requestAnimationFrame(() => quickUpdateNotice.current?.focus({ preventScroll: true }));
+          }} />
+      ) : null}
+      {viewer && supervisor && canLoadCompanyData && forwardingTask && forwardingTask.companyId === companyId ? (
+        <TaskForwardDialog key={`${forwardingTask.companyId}:${forwardingTask.id}:${editingForwardId ?? ''}`} task={forwardingTask} assignmentId={editingForwardId}
+          supervisorName={viewer.name} onForwarded={updateForwardedTask} onClose={closeForwarding} />
       ) : null}
       {canLoadCompanyData && deleteTarget ? (
         <TaskDeleteDialog key={`${deleteTarget.companyId}:${deleteTarget.id}`} task={deleteTarget}

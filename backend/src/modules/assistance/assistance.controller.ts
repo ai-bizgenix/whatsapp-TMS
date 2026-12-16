@@ -11,7 +11,11 @@ import {
   Query,
 } from '@nestjs/common';
 import type { PageQuery } from '../core/database-page';
-import { AssistanceService, type AssistanceInput } from './assistance.service';
+import {
+  AssistanceService,
+  type AssistanceInput,
+  type TaskAssistanceQuery,
+} from './assistance.service';
 
 @Controller('assistance')
 export class AssistanceController {
@@ -35,7 +39,7 @@ export class AssistanceController {
     @Headers('authorization') auth: string,
     @Headers('x-company-id') company: string | undefined,
     @Param('taskId') task: string,
-    @Query() query: PageQuery,
+    @Query() query: TaskAssistanceQuery,
   ) {
     return this.assistance.task(auth, company, task, query);
   }

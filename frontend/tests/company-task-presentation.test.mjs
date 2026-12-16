@@ -1,11 +1,68 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { taskWorkflow } from '../src/app/tasks/task-presentation.ts';
+import { canUpdateReport, employeeTaskInView, reportingInView, taskWorkflow } from '../src/app/tasks/task-presentation.ts';
 
 const owner = { id: 'owner', roles: ['ADMIN'] };
 const assignee = { id: 'assignee', roles: ['EMPLOYEE'] };
 const supervisor = { id: 'supervisor', roles: ['SUPERVISOR'] };
 const inProgress = { status: 'IN_PROGRESS', assignedEmployeeIds: [assignee.id] };
+
+test('a freeze applies to the requested responsibility on mixed employee tasks and direct links', () => {
+  const report = { status: 'IN_PROGRESS', hierarchyCompleted: false, assignmentId: 'temp' };
+  const ownFrozen = { ...inProgress, ownAssignmentFrozen: true, reportingAssignments: [] };
+  assert.equal(taskWorkflow(ownFrozen, assignee).canProgress, false);
+  assert.equal(employeeTaskInView(ownFrozen, 'active'), false);
+  assert.equal(employeeTaskInView({ ...ownFrozen, reportingAssignments: [report] }, 'active'), true);
+
+  const reportFrozen = { ...report, frozen: true };
+  assert.equal(reportingInView(reportFrozen, 'active'), false);
+  assert.equal(canUpdateReport(reportFrozen, 'active', 'NOT_SUBMITTED'), false);
+  assert.equal(employeeTaskInView({ ...inProgress, reportingAssignments: [reportFrozen] }, 'active'), true);
+  assert.equal(taskWorkflow(inProgress, assignee).canProgress, true);
+});
+
+test('report actions use the exact reporting assignment after the daily receipt', () => {
+  const first = { assignmentId: 'first', status: 'COMPLETED', awaitingDailySubmission: true, hierarchyCompleted: false };
+  const second = { ...first, assignmentId: 'second', status: 'IN_PROGRESS', submitted: true };
+  assert.equal(canUpdateReport(first, 'active', 'NOT_SUBMITTED'), true);
+  assert.equal(canUpdateReport(first, 'active', 'SUBMITTED', [second.assignmentId]), false);
+  assert.equal(canUpdateReport(second, 'active', 'SUBMITTED', [second.assignmentId]), true);
+  assert.equal(canUpdateReport(second, 'active', 'NOT_SUBMITTED'), true);
+  assert.equal(canUpdateReport(first, 'active', undefined), false);
+  assert.equal(taskWorkflow({ ...inProgress, assignedEmployeeIds: [] }, assignee).canProgress, false);
+});
+
+test('mixed tasks follow both backend tab projections even when the two responsibilities have different statuses', () => {
+  const work = { assignmentId: 'temp-a', status: 'IN_PROGRESS', awaitingDailySubmission: false, hierarchyCompleted: false };
+  const mixed = { status: 'COMPLETED', ownAssignmentStatus: 'COMPLETED', ownAssignmentInTab: false, reportingAssignments: [work] };
+  assert.equal(employeeTaskInView(mixed, 'active'), true);
+  assert.equal(employeeTaskInView(mixed, 'done'), false);
+  assert.equal(employeeTaskInView({ ...mixed, ownAssignmentInTab: true, reportingAssignments: [] }, 'done'), true);
+  const done = { ...work, status: 'COMPLETED' };
+  const reportOnly = { status: 'COMPLETED', ownAssignmentStatus: null, reportingAssignments: [done, work] };
+  assert.equal(employeeTaskInView(reportOnly, 'done'), true);
+  assert.equal(employeeTaskInView(reportOnly, 'active'), true);
+  assert.equal(employeeTaskInView({ ...reportOnly, reportingAssignments: [{ ...done, hierarchyCompleted: true }] }, 'done'), false);
+});
+
+test('places submitted, waiting and released reports independently of the task status', () => {
+  const done = { assignmentId: 'first', status: 'COMPLETED', awaitingDailySubmission: false, hierarchyCompleted: false };
+  assert.equal(reportingInView(done, 'done'), true);
+  assert.equal(reportingInView(done, 'active'), false);
+  assert.equal(canUpdateReport(done, 'done', 'NOT_SUBMITTED'), false);
+  assert.equal(reportingInView({ ...done, awaitingDailySubmission: true }, 'active'), true);
+  assert.equal(reportingInView({ ...done, hierarchyCompleted: true }, 'done'), false);
+});
+
+test('filters the work type and selected temporary employee independently on each task tab', () => {
+  const report = { temporaryEmployeeId: 'sam', status: 'IN_PROGRESS' };
+  const mixed = { status: 'COMPLETED', ownAssignmentStatus: 'COMPLETED', reportingAssignments: [report] };
+  assert.equal(employeeTaskInView(mixed, 'active', 'tasks'), false);
+  assert.equal(employeeTaskInView(mixed, 'done', 'tasks'), true);
+  assert.equal(employeeTaskInView(mixed, 'active', 'reports', 'sam'), true);
+  assert.equal(employeeTaskInView(mixed, 'active', 'reports', 'nina'), false);
+  assert.equal(employeeTaskInView(mixed, 'done', 'reports'), false);
+});
 
 test('an assigned employee can progress ongoing work immediately', () => {
   assert.deepEqual(taskWorkflow(inProgress, assignee), {

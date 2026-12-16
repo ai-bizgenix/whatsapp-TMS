@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { PushModule } from './modules/push/push.module';
 import { AuthModule } from './modules/auth/auth.module';
 import { DashboardModule } from './modules/dashboard/dashboard.module';
 import { EmployeeModule } from './modules/employee/employee.module';
@@ -15,6 +16,7 @@ import { GoogleDriveModule } from './modules/google-drive/google-drive.module';
 @Module({
   imports: [
     AuthModule,
+    PushModule,
     DashboardModule,
     EmployeeModule,
     HealthModule,

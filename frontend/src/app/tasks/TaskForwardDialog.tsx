@@ -3,6 +3,7 @@ import type { Employee, Task } from '../dashboard/types';
 import { api, ApiError } from '../lib/api';
 import { useLatestRequest } from '../lib/useLatestRequest';
 import { TemporaryEmployeeBadge } from './TaskAssigneeNames';
+import { TaskReportCollectorFields, type CollectorChoice } from './TaskReportCollectorFields';
 
 type RegularCandidate = { employeeId: string; name: string };
 type TemporaryCandidate = { temporaryEmployeeId: string; name: string };
@@ -10,7 +11,7 @@ type Candidate = RegularCandidate | TemporaryCandidate;
 type Candidates<Person extends Candidate = Candidate> = { items: Person[]; hasMore: boolean };
 type SearchResult = { key: string; candidates?: Candidates; error?: string };
 type ForwardFeedback = { message: string } & (
-  { kind: 'confirmation' } | { kind: 'error'; retry?: Candidate }
+  { kind: 'confirmation'; collectorName?: string } | { kind: 'error'; retry?: Candidate }
 );
 
 const maxNameLength = 80;
@@ -48,8 +49,10 @@ async function legacyDepartmentCandidates(
   };
 }
 
-export function TaskForwardDialog({ task, onForwarded, onClose }: {
+export function TaskForwardDialog({ task, assignmentId, supervisorName, onForwarded, onClose }: {
   task: Task;
+  assignmentId?: string;
+  supervisorName: string;
   onForwarded: (updated: Task) => void;
   onClose: () => void;
 }) {
@@ -66,6 +69,10 @@ export function TaskForwardDialog({ task, onForwarded, onClose }: {
   const [result, setResult] = useState<SearchResult>();
   const [pending, setPending] = useState<Candidate>();
   const [feedback, setFeedback] = useState<ForwardFeedback>();
+  const [selectedWorker, setSelectedWorker] = useState<TemporaryCandidate>();
+  const [needsRefresh, setNeedsRefresh] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshRevision, setRefreshRevision] = useState(0);
 
   const { companyId, departmentId, assignedEmployeeIds, id, title } = task;
   const path = `/tasks/${encodeURIComponent(id)}`;
@@ -77,7 +84,14 @@ export function TaskForwardDialog({ task, onForwarded, onClose }: {
   const forwardError = feedback?.kind === 'error' ? feedback.message : '';
   const invalidSearch = name.length > maxNameLength;
   const loading = !invalidSearch && !current;
-  const canSelect = task.canForward === true && task.forwardedByMe !== true;
+  const canSelect = !assignmentId && task.canForward === true && task.forwardedByMe !== true;
+  const editing = assignmentId && task.forwardedTemporaryAssignments?.some((entry) => entry.assignmentId === assignmentId)
+    ? task.temporaryEmployees?.find((worker) => worker.assignmentId === assignmentId) : undefined;
+  const worker = editing ? { temporaryEmployeeId: editing.id, name: editing.name } : selectedWorker;
+  const showCollector = worker && !needsRefresh && (assignmentId
+    ? editing?.reporting?.submitted === false && feedback?.kind !== 'confirmation'
+    : canSelect);
+  const choosingWorker = canSelect && !selectedWorker && !needsRefresh;
 
   useEffect(() => {
     const element = dialog.current;
@@ -87,7 +101,7 @@ export function TaskForwardDialog({ task, onForwarded, onClose }: {
   }, []);
 
   useEffect(() => {
-    if (!canSelect || invalidSearch) return;
+    if (!choosingWorker || invalidSearch) return;
     const request = searchRequests.begin();
     const delay = window.setTimeout(() => {
       const query = new URLSearchParams();
@@ -130,11 +144,11 @@ export function TaskForwardDialog({ task, onForwarded, onClose }: {
       });
     }, name ? 200 : 0);
     return () => { window.clearTimeout(delay); request.cancel(); };
-  }, [assignedEmployeeIds, attempt, canSelect, companyId, departmentId, invalidSearch, key, name, page, path, searchRequests]);
+  }, [assignedEmployeeIds, attempt, choosingWorker, companyId, departmentId, invalidSearch, key, name, page, path, searchRequests]);
 
   useEffect(() => {
-    if (!canSelect && !pending) closeButton.current?.focus({ preventScroll: true });
-  }, [canSelect, pending]);
+    if (!canSelect && !showCollector && !pending) closeButton.current?.focus({ preventScroll: true });
+  }, [canSelect, pending, showCollector]);
 
   function refreshCandidates() {
     searchRequests.cancel();
@@ -149,23 +163,73 @@ export function TaskForwardDialog({ task, onForwarded, onClose }: {
     searchInput.current?.focus({ preventScroll: true });
   }
 
-  async function forward(candidate: Candidate) {
-    if (!canSelect || activeForward.current) return;
+  async function refreshDetail(request: AbortController) {
+    const updated = await api<Task>(path, {
+      headers: { 'x-company-id': companyId },
+      signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+    });
+    if (request.signal.aborted) return;
+    onForwarded(updated);
+    const refreshed = updated.temporaryEmployees?.find((entry) => entry.assignmentId === assignmentId);
+    if (refreshed?.reporting?.submitted) setFeedback(undefined);
+    setNeedsRefresh(false);
+    setRefreshRevision((revision) => revision + 1);
+    return updated;
+  }
+
+  async function retryDetail() {
+    if (activeForward.current) return;
+    const request = new AbortController();
+    activeForward.current = request;
+    setRefreshing(true);
+    try {
+      await refreshDetail(request);
+      if (!request.signal.aborted) setFeedback(undefined);
+    } catch {
+      if (!request.signal.aborted) setFeedback({ kind: 'error', message: 'Could not refresh the task. Try again.' });
+    } finally {
+      activeForward.current = null;
+      if (!request.signal.aborted) setRefreshing(false);
+    }
+  }
+
+  async function forward(candidate: Candidate, collector?: CollectorChoice) {
+    const temporary = 'temporaryEmployeeId' in candidate;
+    const collectorName = collector?.employeeId === null ? supervisorName : collector?.name;
+    if (activeForward.current || needsRefresh || (temporary && !collector)) return;
+    if (assignmentId ? editing?.reporting?.submitted !== false : !canSelect) return;
     const request = new AbortController();
     activeForward.current = request;
     setPending(candidate);
     setFeedback(undefined);
     try {
+      if (assignmentId && editing?.reporting && collector) {
+        await api(`${path}/temporary-assignments/${encodeURIComponent(assignmentId)}/report-collector`, {
+          method: 'PATCH', headers: { 'x-company-id': companyId },
+          body: JSON.stringify({ collectorEmployeeId: collector.employeeId, revision: editing.reporting.revision }),
+          signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
+        });
+        if (request.signal.aborted) return;
+        setFeedback({ kind: 'confirmation', message: 'Report collector changed.', collectorName });
+        setNeedsRefresh(true);
+        try {
+          await refreshDetail(request);
+        } catch {
+          if (!request.signal.aborted) setFeedback({ kind: 'error', message: 'Change saved. Refresh the task to see it.' });
+        }
+        return;
+      }
       const { task: updated, added } = await api<{ task: Task; added: boolean }>(`${path}/forward`, {
         method: 'POST',
         headers: { 'x-company-id': companyId },
-        body: JSON.stringify('temporaryEmployeeId' in candidate
-          ? { temporaryEmployeeId: candidate.temporaryEmployeeId }
+        body: JSON.stringify(temporary
+          ? { temporaryEmployeeId: candidate.temporaryEmployeeId, collectorEmployeeId: collector?.employeeId }
           : { employeeId: candidate.employeeId }),
         signal: AbortSignal.any([request.signal, AbortSignal.timeout(15000)]),
       });
       if (request.signal.aborted) return;
-      setFeedback({ kind: 'confirmation', message: added
+      setSelectedWorker(undefined);
+      setFeedback({ kind: 'confirmation', collectorName: added ? collectorName : undefined, message: added
         ? `Task forwarded to ${candidate.name}.`
         : `${candidate.name} is already assigned to this task.` });
       if (updated.canForward === true && updated.forwardedByMe !== true) {
@@ -181,10 +245,21 @@ export function TaskForwardDialog({ task, onForwarded, onClose }: {
       const refresh = failure instanceof ApiError && [403, 404, 409].includes(failure.status);
       setFeedback({
         kind: 'error',
-        message: failure instanceof ApiError ? failure.message : 'Could not confirm forwarding. Try again.',
-        retry: refresh ? undefined : candidate,
+        message: failure instanceof ApiError ? failure.message : assignmentId ? 'Could not save the change. Try again.' : 'Could not confirm forwarding. Try again.',
+        retry: refresh || temporary ? undefined : candidate,
       });
-      if (refresh) {
+      if (temporary && refresh) {
+        setNeedsRefresh(true);
+        try {
+          const fresh = await refreshDetail(request);
+          if (failure.status === 409 && fresh?.temporaryEmployees?.some((entry) =>
+            entry.assignmentId === assignmentId && entry.reporting?.submitted === false)) {
+            setFeedback({ kind: 'error', message: 'The report collector changed. Choose again.' });
+          }
+        } catch {
+          if (!request.signal.aborted) setFeedback({ kind: 'error', message: 'Could not refresh the task. Try again.' });
+        }
+      } else if (refresh) {
         setPage(1);
         refreshCandidates();
         searchInput.current?.focus({ preventScroll: true });
@@ -210,14 +285,14 @@ export function TaskForwardDialog({ task, onForwarded, onClose }: {
     >
       <header className="mb-4 flex items-start justify-between gap-3">
         <div className="min-w-0">
-          <h2 id={titleId} className="text-lg font-semibold">Forward task</h2>
+          <h2 id={titleId} className="text-lg font-semibold">{assignmentId ? 'Change report collector' : 'Forward task'}</h2>
           <p className="text-sm text-[var(--muted)] [overflow-wrap:anywhere]">{title}</p>
         </div>
-        <button ref={closeButton} type="button" className="overview-outline-action min-h-11 shrink-0" disabled={!!pending}
+        <button ref={closeButton} type="button" className="overview-outline-action min-h-11 shrink-0" disabled={!!pending || refreshing}
           onClick={() => { if (!activeForward.current) dialog.current?.close(); }}>Close</button>
       </header>
 
-      {canSelect ? <>
+      {choosingWorker ? <>
       <label htmlFor={searchId} className="text-sm font-medium">Employee name</label>
       <input
         id={searchId}
@@ -259,7 +334,12 @@ export function TaskForwardDialog({ task, onForwarded, onClose }: {
             {candidates.items.map((candidate) => (
               <li key={'temporaryEmployeeId' in candidate ? `temporary-${candidate.temporaryEmployeeId}` : candidate.employeeId} className="min-w-0">
                 <button type="button" className="workspace-field min-h-11 w-full rounded-lg border border-transparent px-3 py-2 text-left text-sm font-medium text-[var(--text)] hover:border-[var(--line)] disabled:opacity-60 [overflow-wrap:anywhere]"
-                  disabled={!!pending} onClick={() => void forward(candidate)}>
+                  disabled={!!pending} onClick={() => {
+                    if ('temporaryEmployeeId' in candidate) {
+                      setSelectedWorker(candidate);
+                      setFeedback(undefined);
+                    } else void forward(candidate);
+                  }}>
                   {candidate.name}
                   {'temporaryEmployeeId' in candidate ? <> <TemporaryEmployeeBadge /></> : null}
                 </button>
@@ -279,8 +359,32 @@ export function TaskForwardDialog({ task, onForwarded, onClose }: {
       </div>
       </> : null}
 
+      {showCollector && worker ? (
+        <TaskReportCollectorFields key={`${worker.temporaryEmployeeId}:${editing?.reporting?.revision ?? 0}:${refreshRevision}`}
+          taskPath={path} companyId={companyId} workerName={worker.name} assignmentId={assignmentId}
+          current={editing?.reporting} busy={!!pending} onSave={(choice) => void forward(worker, choice)}
+          onBack={assignmentId ? undefined : () => {
+            setSelectedWorker(undefined);
+            setFeedback(undefined);
+            requestAnimationFrame(() => searchInput.current?.focus({ preventScroll: true }));
+          }} />
+      ) : null}
+      {assignmentId && !needsRefresh && editing?.reporting?.submitted && (
+        <p role="status" className="text-sm">Report already submitted.</p>
+      )}
+      {assignmentId && !needsRefresh && !editing?.reporting && (
+        <p role="status" className="text-sm">This report is no longer available.</p>
+      )}
+      {needsRefresh && (
+        <button type="button" className="overview-outline-action min-h-11" disabled={!!pending || refreshing}
+          onClick={() => void retryDetail()}>{refreshing ? 'Refreshing…' : 'Refresh task'}</button>
+      )}
+
       <p role="status" className="text-sm text-[var(--muted)] not-empty:mt-3 [overflow-wrap:anywhere]">
-        {pending ? `Forwarding to ${pending.name}…` : feedback?.kind === 'confirmation' ? feedback.message : ''}
+        {pending ? assignmentId ? 'Saving…' : `Forwarding to ${pending.name}…` : feedback?.kind === 'confirmation' ? feedback.message : ''}
+        {!pending && feedback?.kind === 'confirmation' && feedback.collectorName ? (
+          <span className="block">Report collector: {feedback.collectorName}</span>
+        ) : null}
       </p>
       {feedback?.kind === 'error' ? (
         <div className="mt-3 grid gap-2">

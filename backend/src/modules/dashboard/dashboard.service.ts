@@ -1,21 +1,43 @@
 import { Injectable } from '@nestjs/common';
 import { CoreService } from '../core/core.service';
+import { readDashboardOverview } from './dashboard-overview';
 import {
   employeeInCompanyDepartment,
   supervisedEmployee,
 } from '../core/supervisor-scope';
 import { taskDeletionAvailable } from '../task/task-visibility';
+import {
+  actionableTask,
+  effectiveAssignmentDue,
+  reschedulesAvailable,
+  unfrozenAssignment,
+} from '../task/task-reschedule-visibility';
 
-function departmentTaskCtes(liveTasks: string) {
+// A task with several deadlines counts once, at the earliest deadline for
+// unfinished, actionable work in the group. Unassigned tasks keep their due date.
+function workloadDue(reschedules: boolean) {
+  if (!reschedules) return 't.due_at';
+  return `COALESCE((SELECT min(${effectiveAssignmentDue('work', 't')})
+    FROM public.task_assignments work
+    WHERE work.company_id = t.company_id AND work.task_id = t.id
+      AND work.unassigned_at IS NULL AND work.status = 'IN_PROGRESS'
+      AND ${unfrozenAssignment('work')}), t.due_at)`;
+}
+
+function departmentTaskCtes(liveTasks: string, reschedules: boolean) {
   return `visible_departments AS (
   SELECT id, company_id, name, subcategory_id FROM public.departments
   WHERE company_id = $1 AND ($2::uuid[] IS NULL OR id = ANY($2))
 ), department_tasks AS (
-  SELECT t.id AS task_id, d.id AS department_id, t.status
+  SELECT t.id AS task_id, d.id AS department_id, t.status, ${workloadDue(reschedules)} AS due_at
   FROM public.tasks t JOIN visible_departments d ON d.company_id = t.company_id AND d.id = t.department_id
   WHERE t.company_id = $1 ${liveTasks}
   UNION ALL
-  SELECT DISTINCT t.id, d.id, t.status
+  SELECT t.id, d.id, t.status, ${
+    reschedules
+      ? `min(${effectiveAssignmentDue('a', 't')}) FILTER (WHERE a.status = 'IN_PROGRESS' AND ${unfrozenAssignment('a')})`
+      : 'min(t.due_at)'
+  } AS due_at
   FROM public.tasks t
   JOIN public.task_assignments a ON a.company_id = t.company_id AND a.task_id = t.id AND a.unassigned_at IS NULL
   JOIN public.employees e ON e.company_id = a.company_id AND e.id = a.employee_id
@@ -28,6 +50,8 @@ function departmentTaskCtes(liveTasks: string) {
       WHERE x.company_id = t.company_id AND x.task_id = t.id AND x.unassigned_at IS NULL
         AND x.employee_id <> $3 AND NOT (${supervisedEmployee('other', '$2')})
     ))
+  GROUP BY t.id, d.id
+  ${reschedules ? `HAVING bool_or(${unfrozenAssignment('a')} AND a.status = 'IN_PROGRESS') OR bool_and(${unfrozenAssignment('a')})` : ''}
 )`;
 }
 
@@ -49,6 +73,14 @@ type WorkloadRow = {
 export class DashboardService {
   constructor(private readonly core: CoreService) {}
 
+  async getOverview(auth: string, company: string) {
+    const actor = await this.core.actor(auth);
+    this.core.requireTaskManager(actor);
+    return this.core.scoped(actor, company, false, (manager, scope) =>
+      readDashboardOverview(manager, actor, scope),
+    );
+  }
+
   async getDashboard(auth: string, company: string) {
     const actor = await this.core.actor(auth);
     this.core.requireTaskManager(actor);
@@ -56,8 +88,12 @@ export class DashboardService {
       const liveTasks = (await taskDeletionAvailable(db))
         ? 'AND t.deleted_at IS NULL'
         : '';
+      const reschedules = await reschedulesAvailable(db);
+      const included = reschedules
+        ? `AND (t.status = 'COMPLETED' OR ${actionableTask('t')})`
+        : '';
       const departments = await db.query(
-        `WITH ${departmentTaskCtes(liveTasks)}
+        `WITH ${departmentTaskCtes(liveTasks + ' ' + included, reschedules)}
          SELECT d.id, d.name, s.name AS "subcategoryName",
            count(t.task_id) FILTER (WHERE t.status = 'IN_PROGRESS')::int AS "inProgress",
            count(t.task_id) FILTER (WHERE t.status = 'COMPLETED')::int AS completed
@@ -80,6 +116,7 @@ export class DashboardService {
                count(a.id) FILTER (WHERE a.status = 'COMPLETED')::int AS completed
              FROM public.employees e
              LEFT JOIN public.task_assignments a ON a.company_id = e.company_id AND a.employee_id = e.id AND a.unassigned_at IS NULL
+               ${reschedules ? `AND ${unfrozenAssignment('a')}` : ''}
              WHERE e.company_id = $1 GROUP BY e.id HAVING e.is_active OR count(a.id) > 0
              ORDER BY lower(e.name), e.id`,
               [scope.companyId],
@@ -107,12 +144,17 @@ export class DashboardService {
       const liveTasks = (await taskDeletionAvailable(db))
         ? 'AND t.deleted_at IS NULL'
         : '';
+      const reschedules = await reschedulesAvailable(db);
+      const included = reschedules
+        ? `AND (t.status = 'COMPLETED' OR ${actionableTask('t')})`
+        : '';
       const [companyRow, ...rows]: WorkloadRow[] = await db.query(
-        `WITH ${departmentTaskCtes(liveTasks)},
+        `WITH ${departmentTaskCtes(liveTasks + ' ' + included, reschedules)},
          company_tasks AS (
-           SELECT t.id, t.status, t.due_at FROM public.tasks t WHERE t.company_id = $1 ${liveTasks}
+           SELECT t.id, t.status, ${workloadDue(reschedules)} AS due_at
+           FROM public.tasks t WHERE t.company_id = $1 ${liveTasks} ${included}
          ), unassigned_tasks AS (
-           SELECT t.id FROM company_tasks t
+           SELECT t.id, t.due_at FROM company_tasks t
            WHERE NOT EXISTS (SELECT 1 FROM department_tasks d WHERE d.task_id = t.id)
          ), groups AS (
            SELECT 'company' AS kind, $1::uuid AS id, ''::text AS name, NULL::uuid AS subcategory_id
@@ -127,15 +169,16 @@ export class DashboardService {
            SELECT 'unassigned', $1, 'Tasks without a department', NULL::uuid
            WHERE EXISTS (SELECT 1 FROM unassigned_tasks)
          ), group_tasks AS (
-           SELECT 'company' AS kind, $1::uuid AS group_id, id AS task_id FROM company_tasks
+           SELECT 'company' AS kind, $1::uuid AS group_id, id AS task_id, due_at FROM company_tasks
            UNION ALL
-           SELECT DISTINCT CASE WHEN d.subcategory_id IS NULL THEN 'central' ELSE 'subcategory' END,
-             COALESCE(d.subcategory_id, $1), t.task_id
+           SELECT CASE WHEN d.subcategory_id IS NULL THEN 'central' ELSE 'subcategory' END,
+             COALESCE(d.subcategory_id, $1), t.task_id, min(t.due_at)
            FROM department_tasks t JOIN visible_departments d ON d.id = t.department_id
+           GROUP BY d.subcategory_id, t.task_id
            UNION ALL
-           SELECT 'department', department_id, task_id FROM department_tasks
+           SELECT 'department', department_id, task_id, due_at FROM department_tasks
            UNION ALL
-           SELECT 'unassigned', $1, id FROM unassigned_tasks
+           SELECT 'unassigned', $1, id, due_at FROM unassigned_tasks
          ), cutoff AS (
            SELECT (date_trunc('day', now() AT TIME ZONE 'Asia/Kolkata') + interval '1 day')
              AT TIME ZONE 'Asia/Kolkata' AS tomorrow
@@ -147,9 +190,9 @@ export class DashboardService {
                'IN_PROGRESS', count(*) FILTER (WHERE t.status = 'IN_PROGRESS')::int,
                'COMPLETED', count(*) FILTER (WHERE t.status = 'COMPLETED')::int
              ),
-             'overdue', count(*) FILTER (WHERE t.status <> 'COMPLETED' AND t.due_at < now())::int,
+             'overdue', count(*) FILTER (WHERE t.status <> 'COMPLETED' AND link.due_at < now())::int,
              'dueToday', count(*) FILTER (
-               WHERE t.status <> 'COMPLETED' AND t.due_at >= now() AND t.due_at < cutoff.tomorrow
+               WHERE t.status <> 'COMPLETED' AND link.due_at >= now() AND link.due_at < cutoff.tomorrow
              )::int
            ) AS stats
          FROM groups g CROSS JOIN cutoff

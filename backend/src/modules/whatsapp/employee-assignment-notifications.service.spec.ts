@@ -1,6 +1,7 @@
 import { Logger } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
 import { CoreService, type Actor } from '../core/core.service';
+import * as rescheduleVisibility from '../task/task-reschedule-visibility';
 import { EmployeeAssignmentNotifications } from './employee-assignment-notifications.service';
 import type { EmployeeAssignmentTemplate } from './employee-assignment-template';
 import { MetaWhatsappClient, type SendResult } from './meta-whatsapp.client';
@@ -68,6 +69,9 @@ describe('Employee assignment notification ledger', () => {
   let inTransaction: boolean;
 
   beforeEach(() => {
+    jest
+      .spyOn(rescheduleVisibility, 'reschedulesAvailable')
+      .mockResolvedValue(true);
     process.env = {
       ...originalEnvironment,
       WHATSAPP_PHONE_NUMBER_ID: channel,
@@ -131,6 +135,8 @@ describe('Employee assignment notification ledger', () => {
       expect(statement).toContain("m.role = 'EMPLOYEE' OR m.role IS NULL");
       expect(statement).toContain('a.assigned_by_user_id = $3');
       expect(statement).toContain('a.company_id = $1');
+      expect(statement).toContain('hold_request.assignment_id = a.id');
+      expect(statement).toContain('COALESCE(a.rescheduled_due_at, t.due_at)');
       expect(statement).toContain(
         "ON CONFLICT (company_id, outbound_intent_key) WHERE direction = 'OUTBOUND' DO NOTHING",
       );
@@ -258,6 +264,8 @@ describe('Employee assignment notification ledger', () => {
 
     const [statement] = claim.query.mock.calls[0];
     expect(statement).toContain('a.unassigned_at IS NULL');
+    expect(statement).toContain('hold_request.assignment_id = a.id');
+    expect(statement).toContain('a.rescheduled_due_at');
     expect(statement).toContain('t.department_id');
     expect(statement).toContain('e.whatsapp_number = n.peer_number');
     expect(statement).toContain('a.assigned_by_user_id = $3');
@@ -298,6 +306,10 @@ describe('Employee assignment notification ledger', () => {
       const [statement, parameters] = claim.query.mock.calls[0];
       expect(parameters).toEqual([companyId, intentId, actor.id]);
       expect(statement).toContain('FOR UPDATE OF n');
+      expect(statement).toContain(
+        'COALESCE(a.rescheduled_due_at, t.due_at) AT TIME ZONE c.timezone',
+      );
+      expect(statement).not.toContain("n.content->>'dueDate'");
       expect(statement).toContain('e.name AS "employeeName"');
       expect(statement).toContain(
         'e.company_id = a.company_id AND e.id = a.employee_id',

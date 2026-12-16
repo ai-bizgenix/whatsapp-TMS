@@ -1,14 +1,16 @@
 ﻿'use client';
 
 import { useState, type FormEvent } from 'react';
+import { PaperAirplaneIcon } from '@heroicons/react/24/solid';
 import type { Recipient } from './assistance-api';
 
 type Props = {
   recipient?: Recipient;
+  compactReply?: boolean;
   onSubmit: (message: string) => Promise<void>;
 };
 
-export function AssistanceMessageForm({ recipient, onSubmit }: Props) {
+export function AssistanceMessageForm({ recipient, compactReply, onSubmit }: Props) {
   const [message, setMessage] = useState('');
   const [pending, setPending] = useState(false);
   const [error, setError] = useState('');
@@ -26,6 +28,24 @@ export function AssistanceMessageForm({ recipient, onSubmit }: Props) {
     } finally {
       setPending(false);
     }
+  }
+
+  if (compactReply) {
+    return (
+      <form className="grid gap-2" onSubmit={send}>
+        <div className="flex items-end gap-2">
+          <textarea aria-label="Write a reply" placeholder="Write a reply" required rows={1} maxLength={2000}
+            disabled={pending} value={message} onChange={(event) => setMessage(event.target.value)}
+            className="workspace-field min-h-11 min-w-0 flex-1 resize-y rounded-2xl border bg-[var(--surface-strong)] px-3 py-2.5 text-base" />
+          <button type="submit" aria-label={pending ? 'Sending reply' : 'Send reply'} disabled={pending || !message.trim()}
+            className="workspace-primary inline-flex size-11 shrink-0 items-center justify-center rounded-full disabled:opacity-60">
+            <PaperAirplaneIcon aria-hidden="true" className="size-5" />
+          </button>
+        </div>
+        {pending ? <p role="status" className="sr-only">Sending reply</p> : null}
+        {error ? <p role="alert" className="text-sm text-[var(--danger)]">{error}</p> : null}
+      </form>
+    );
   }
 
   return (

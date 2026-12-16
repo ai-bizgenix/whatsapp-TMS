@@ -4,13 +4,20 @@ import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { createReportingFixture } from './task-reporting-fixture.mjs';
+import { addTemporaryReviewItems, temporaryReviewResponse, verifyTemporaryReview } from './temporary-report-review.browser.mjs';
+import { createDashboardFixture } from './dashboard-overview.browser.mjs';
 
 // Like company-creation.browser.mjs, this drives a local Next.js instance with a mocked API.
 const photosOnly = process.argv.includes('--photos-only');
 const hierarchyOnly = process.argv.includes('--hierarchy-only');
 const adminHierarchyOnly = process.argv.includes('--admin-hierarchy-only');
+const temporaryReviewOnly = process.argv.includes('--temporary-review-only');
 const taskDeleteOnly = process.argv.includes('--task-delete-only');
 const temporaryForwardOnly = process.argv.includes('--temporary-forward-only');
+const reportingOnly = process.argv.includes('--reporting-only');
+const reschedulesOnly = process.argv.includes('--reschedules-only');
+const dashboardsOnly = process.argv.includes('--dashboards-only');
 const origin = new URL(
   process.env.TMS_BROWSER_ORIGIN || 'http://localhost:3010',
 ).origin;
@@ -139,6 +146,7 @@ const users = {
   },
   employee: user(priya),
 };
+const dashboard = createDashboardFixture({ company, satelliteCompany, supervisor, priya, meera, dispatch });
 const task = (id, title, assignees, fields = {}) => ({
   id,
   title,
@@ -328,7 +336,7 @@ const localDate = '2030-12-28';
 const nextRolloverAt = new Date(Date.now() + 3_600_000).toISOString();
 const employeeLatestUpdates = new Map();
 let dailyReceipt = null;
-let rejectDailyTransport = true;
+let rejectDailyTransport = !reportingOnly;
 let newlyEligible = false;
 
 const hierarchyPath = '/api/tasks/hierarchy';
@@ -376,6 +384,12 @@ const temporaryForwardRecipient = {
 const temporaryForwardTask = task('temporary-forward', 'Audit the warehouse cartons', [supervisor], {
   canForward: true, forwardedByMe: false, temporaryEmployees: [], forwardedTemporaryAssignments: [],
 });
+const reportingFixture = reportingOnly ? createReportingFixture({
+  task, worker: temporaryForwardRecipient, supervisor, priya, meera, localDate, nextRolloverAt,
+}) : undefined;
+const reschedules = reschedulesOnly ? (await import('./task-reschedule.browser.mjs')).createRescheduleBrowser({
+  company, satelliteCompany, task, supervisor, priya, meera, dispatch,
+}) : null;
 const hierarchyAdminTask = task('hierarchy-direct', 'Check direct dispatch count', [priya]);
 const hierarchyLateForwardedTask = task('hierarchy-late-forwarded', 'Review newly forwarded courier confirmations', [priya], {
   isForwarded: true, originalAssignerName: supervisor.name,
@@ -662,7 +676,7 @@ const retryQuery = 'temporary';
 const destinationConflict =
   'Forwarded assignees must belong to the destination department. Explicitly remove those outside the department before moving the task.';
 const refreshedDeadline = '2031-01-02T12:30:00.000Z';
-let role = adminHierarchyOnly || taskDeleteOnly ? 'admin' : photosOnly ? 'employee' : 'supervisor';
+let role = adminHierarchyOnly || taskDeleteOnly || dashboardsOnly ? 'admin' : photosOnly ? 'employee' : 'supervisor';
 let singleSupervisorDepartment = false;
 let rejectSearch = true;
 let requireCandidateSearch = false;
@@ -673,6 +687,10 @@ async function mockAdminHierarchy(path, method, body, scope) {
   assert.equal(role, 'admin');
   const items = adminCompanyReviews.get(scope);
   if (!items) return [403, { message: 'Select a company you manage or belong to.' }];
+  if (temporaryReviewOnly) {
+    const response = temporaryReviewResponse(items, role, path, method, body, evidencePng, hierarchyEvent);
+    if (response) return response;
+  }
   if (path === hierarchyPath && method === 'GET') {
     if (scope === company.id && adminPauseCompanyRead) {
       adminPauseCompanyRead = false;
@@ -757,6 +775,10 @@ async function mockHierarchy(path, method, body, date) {
       (item !== hierarchyMeera || hierarchyMeeraPublished) && (item !== hierarchyZoya || hierarchyZoyaPublished) &&
       (item !== hierarchyLegacyEvidence || hierarchyLegacyPublished))
     : hierarchyItems.filter(({ employeeUserId }) => employeeUserId === priya.id);
+  if (temporaryReviewOnly) {
+    const response = temporaryReviewResponse(visible, role, path, method, body, evidencePng, hierarchyEvent);
+    if (response) return response;
+  }
   if (path === hierarchyPath && method === 'GET') return [200, {
     items: date ? visible.filter(({ localDate }) => localDate === date) : visible,
     retainedTasks: role === 'supervisor' ? (hierarchyReport
@@ -826,6 +848,14 @@ async function mockHierarchy(path, method, body, date) {
 
 async function mock(url, method, body, scope) {
   const { pathname: path, searchParams: query } = url;
+  if (path === '/api/dashboard/overview') return dashboard.response(role, scope, method);
+  if (dashboardsOnly && path === '/api/task-recurrences') return [200, []];
+  const rescheduleResponse = await reschedules?.mock(url, method, body, scope, role);
+  if (rescheduleResponse) return rescheduleResponse;
+  if (path === '/api/task-reschedule-notifications') return [200, { unread: 0, latestChangeId: null, previews: [] }];
+  const reportingResponse = reportingFixture?.mock(url, method, body, scope, role);
+  if (reportingResponse) return reportingResponse;
+  if (path === '/api/task-reporting-notifications') return [200, { unread: 0, latestChangeId: null, previews: [] }];
   if (path === '/api/auth/session') return [200, users[role]];
   if (path === '/api/companies') return [200, role === 'admin' ? [company, satelliteCompany] : [company]];
   if (path === '/api/dashboard')
@@ -835,6 +865,7 @@ async function mock(url, method, body, scope) {
       return [200, { ...organization, uncategorizedDepartments: [satelliteDispatch] }];
     }
     if (role === 'admin') return [200, { allowsSubcategories: true, subcategories: [dispatchShop, packingShop], uncategorizedDepartments: [] }];
+    if (reportingOnly && role === 'employee') return [200, { allowsSubcategories: true, subcategories: [dispatchShop], uncategorizedDepartments: [packing] }];
     if (role === 'supervisor') return [200, {
       allowsSubcategories: true,
       subcategories: [dispatchShop],
@@ -843,7 +874,7 @@ async function mock(url, method, body, scope) {
     return [200, organization];
   }
   if (path === '/api/employees') return [200, scope === satelliteCompany.id ? [] : roster];
-  if (path === '/api/temporary-employees' && (hierarchyOnly || adminHierarchyOnly || taskDeleteOnly || temporaryForwardOnly)) return [200, []];
+  if (path === '/api/temporary-employees' && (hierarchyOnly || adminHierarchyOnly || taskDeleteOnly || temporaryForwardOnly || reportingOnly || reschedulesOnly || dashboardsOnly)) return [200, []];
   if (path === '/api/tasks/assignees')
     return [
       200,
@@ -889,6 +920,7 @@ async function mock(url, method, body, scope) {
     assert.equal(scope, company.id);
     return [200, hierarchyOnly ? hierarchyEmployeeDailySummary() : employeeDailySummary()];
   }
+  if (path === '/api/tasks/report-people') return [200, []];
   if (path === dailySubmitPath && method === 'POST') {
     assert.equal(role, 'employee');
     assert.equal(scope, company.id);
@@ -1137,6 +1169,7 @@ async function mock(url, method, body, scope) {
     }
     return [201, taskResponse(selected)];
   }
+  if (route === 'report-collectors' && temporaryForwardOnly) return [200, { items: [candidate(priya)], hasMore: false }];
   if (route === 'forward-candidates') {
     const name = query.get('q') ?? '';
     if (query.get('assignmentType') === 'TEMPORARY') {
@@ -1190,7 +1223,7 @@ async function mock(url, method, body, scope) {
     if (temporaryForwardOnly && selected === temporaryForwardTask) {
       assert.equal(role, 'supervisor');
       assert.equal(scope, company.id);
-      assert.deepEqual(body, { temporaryEmployeeId: temporaryForwardRecipient.id });
+      assert.deepEqual(body, { temporaryEmployeeId: temporaryForwardRecipient.id, collectorEmployeeId: null });
       assert.equal(selected.canForward, true);
       Object.assign(selected, {
         assignedEmployeeIds: [], assignedEmployees: [],
@@ -1340,6 +1373,9 @@ scenarios: try {
         assert.equal(headers.authorization, 'Bearer mock-' + role);
       }
       const requestContentType = headers['content-type'];
+      if (reschedulesOnly && request.method !== 'OPTIONS' && /reschedule/.test(url.pathname)) {
+        assert.equal(headers.authorization, 'Bearer mock-' + role);
+      }
       let body;
       if (requestContentType?.startsWith('multipart/form-data')) {
         assert.match(requestContentType, /^multipart\/form-data;\s*boundary=\S+$/);
@@ -1488,11 +1524,12 @@ scenarios: try {
   const rowControl = (row, selector) =>
     `(${listRow(row)})?.querySelector(${json(selector)})`;
   const supervisorActions = (row) => rowControl(row, '[role="group"][aria-label="Actions"]');
+  const actionsHeading = select('[class*="taskColumnHead"] > span:last-child');
   const mobileSupervisorStack = (row, expectedTitles) => `(() => {
     const task = ${listRow(row)};
     const stack = task?.querySelector('[class*="taskSerial"]');
     const serial = stack?.querySelector('[class*="taskNumber"]')?.getBoundingClientRect();
-    const actions = Array.from(task?.querySelectorAll('button[title="Assistance"], button[title="Forward task"], a[title="Open task"], a[title="Edit task"]') ?? []);
+    const actions = Array.from(task?.querySelectorAll('button[title="Assistance"], a[title="Open task"], a[title="Edit task"]') ?? []);
     if (!serial || JSON.stringify(actions.map((action) => action.title)) !== ${json(JSON.stringify(expectedTitles))}) return false;
     const center = serial.left + serial.width / 2;
     const boxes = actions.map((action) => action.getBoundingClientRect());
@@ -1508,10 +1545,10 @@ scenarios: try {
         [style.paddingTop, style.paddingRight, style.paddingBottom, style.paddingLeft].every((padding) => padding === '0px');
     }) && ${mobileWidthFits};
   })()`;
-  const forwardAtTaskEdge = (row) => `(() => {
+  const forwardAtTaskEdge = (row, control = forwardButton(row)) => `(() => {
     const cell = ${rowControl(row, '[class*="taskTitle"]')};
     const title = ${rowControl(row, 'h2 a')};
-    const button = ${forwardButton(row)};
+    const button = ${control};
     if (!cell?.contains(button) || !title || (${supervisorActions(row)})?.contains(button)) return false;
     const cellBox = cell.getBoundingClientRect();
     const iconBox = button.getBoundingClientRect();
@@ -1541,14 +1578,13 @@ scenarios: try {
   const dailySubmitRequests = () => requests.filter(({ path, method }) => path === dailySubmitPath && method === 'POST');
   const dailyCount = (value) => `Array.from(document.querySelectorAll('span[role="status"]'))
     .some((status) => status.innerText.trim() === ${json(`Updated Today: ${value}`)})`;
-  let employeeChoiceColors;
   async function assertLatestEmployeeUpdate(row, mobile = false) {
     const latest = employeeLatestUpdates.get(row.id);
     const group = rowControl(row, '[role="group"][aria-label="Latest update"]');
     const photo = rowControl(row, '[aria-label="Open update photo for ' + row.title + ' in new tab"]');
     const status = latest.status === 'PROGRESS' ? 'Working' : 'Done';
     await wait(`(${group})?.getClientRects().length > 0 &&
-      getComputedStyle(${group}).backgroundColor === ${json(employeeChoiceColors[latest.status])} &&
+      (${group}).classList.contains(${json(latest.status === 'COMPLETED' ? 'bg-[var(--workspace-accent-soft)]' : 'bg-sky-100')}) &&
       (${group}).innerText.includes(${json(status)}) && (${group}).innerText.includes(${json(latest.note)}) &&
       (${group}).querySelector('time[datetime="${latest.recordedAt}"]')?.textContent === '28 Dec 2030' &&
       ${latest.hasPhoto
@@ -1563,7 +1599,7 @@ scenarios: try {
     }
   }
   async function assertDailyControlsNearFilters(mobile) {
-    const filter = mobile ? buttonText('document', 'View filters') : select('button[title="Due today"]');
+    const filter = mobile ? buttonText('document', 'View filters') : select('select[aria-label="Department"]');
     await wait(`(() => {
       const button = ${dailySubmit};
       const anchor = ${filter};
@@ -1572,7 +1608,7 @@ scenarios: try {
       const filterBounds = anchor.getBoundingClientRect();
       return anchor.closest('[class*="filterBar"]')?.contains(button) && bounds.height >= 44 &&
         getComputedStyle(button).borderTopLeftRadius === '60%' &&
-        ${mobile ? 'bounds.top >= filterBounds.bottom' : 'Math.abs(bounds.top - filterBounds.top) <= 1 && bounds.left >= filterBounds.right'};
+        (${mobile ? 'bounds.top >= filterBounds.bottom' : 'bounds.top >= filterBounds.bottom || bounds.left >= filterBounds.right'});
     })()`);
   }
   const taskStatusBadge = (row, status = row.status) => rowControl(row, `[data-status="${status}"]`);
@@ -1592,6 +1628,17 @@ scenarios: try {
   const assistance = (row) => rowControl(row, `button[aria-label="Assistance for ${row.title}"]`);
   const actionGroup = (row) => rowControl(row, `[role="group"][aria-label="Quick update for ${row.title}"]`);
   const updateCell = (row) => rowControl(row, '[role="group"][aria-label="Update"]');
+  const temporaryNameCentered = (row, name) => `(() => {
+    const cell = ${updateCell(row)};
+    const label = Array.from(cell?.querySelectorAll('[data-update-assignee]') ?? [])
+      .find((item) => item.innerText.replace(/\\s+/g, ' ').trim() === ${json(name + ' Temporary')});
+    if (!label) return false;
+    const contents = document.createRange();
+    contents.selectNodeContents(label);
+    const text = contents.getBoundingClientRect();
+    const column = cell.getBoundingClientRect();
+    return text.width > 0 && Math.abs((text.left + text.right - column.left - column.right) / 2) <= 2;
+  })()`;
   const forwardedRecipientLabel = (row, name) =>
     `(${updateCell(row)})?.innerText.replace(/\\s+/g, ' ').trim() === ${json(name)}`;
   const activeEmployeeQuickChoices = (row) => `(${updateButton(row, 'done')})?.disabled === false &&
@@ -1618,7 +1665,6 @@ scenarios: try {
   }
 
   async function assertAdminTaskCard(row, action, mobile, forwarder) {
-    const title = rowControl(row, '[class*="taskTitle"]');
     const metadata = rowControl(row, '[class*="supervisorTaskMeta"]');
     const due = rowControl(row, '[class*="taskDue"]');
     const update = rowControl(row, '[role="group"][aria-label="Update"]');
@@ -1627,7 +1673,7 @@ scenarios: try {
       ? '(' + due + ').innerText.includes("No deadline")'
       : '(' + due + ').querySelector("time")?.getAttribute("datetime") === ' + json(row.dueDate);
     assert.ok(await evaluate('(' + metadata + ')?.lastElementChild === (' + due + ') && ' + dueText + ' && ' +
-      expectedImportance(row) + ' && !(' + title + ').innerText.includes(' + json(row.departmentName) + ') && ' +
+      expectedImportance(row) + ' && !(' + taskLocationLine(row, row.departmentName) + ') && ' +
       '!(' + forwardButton(row) + ') && !(' + assistance(row) + ') && !(' + updateButton(row, 'working') + ') && ' + mobileWidthFits));
     if (row.isForwarded) {
       assert.ok(await evaluate(visibleForwardedBadgeCount(row) + ' === 1 && (' + badge + ').parentElement === (' + metadata + ')'));
@@ -1641,8 +1687,8 @@ scenarios: try {
     const open = openTask(openRow);
     await assertDetailActionLayout(openRow, 'Open task', mobile);
     if (mobile) {
-      assert.ok(await evaluate(`${mobileSupervisorStack(forwardRow, ['Assistance', 'Forward task', 'Open task'])} &&
-        ${mobileSupervisorStack(openRow, ['Open task'])}`), 'Mobile Forward and Open sit below their row numbers');
+      assert.ok(await evaluate(`${forwardAtTaskEdge(forwardRow)} && ${mobileSupervisorStack(forwardRow, ['Assistance', 'Open task'])} &&
+        ${mobileSupervisorStack(openRow, ['Open task'])}`), 'Mobile Forward sits at the Task edge and Open sits below its row number');
       return;
     }
     assert.ok(await evaluate(`${forwardAtTaskEdge(forwardRow)} && (${forward}).innerText.trim() === '' &&
@@ -1662,32 +1708,17 @@ scenarios: try {
   const visibleForwardedBadgeCount = (row) =>
     `Array.from((${listRow(row)})?.querySelectorAll('[class*="forwardedBadge"]') ?? [])
       .filter((badge) => badge.getClientRects().length > 0 && badge.innerText === 'FORWARDED').length`;
-  const supervisorPeople = (row) => rowControl(row, '[class*="taskPeople"]');
-  const supervisorPerson = (row, label, name) => `(() => {
-    const people = ${supervisorPeople(row)};
-    const strong = people?.querySelector('strong');
-    return people?.innerText.replace(/\\s+/g, ' ').trim() === ${json(`${label}: ${name}`)} &&
-      strong?.innerText.trim() === ${json(name)} && Number(getComputedStyle(strong).fontWeight) >= 600;
-  })()`;
-  async function assertMobilePeoplePlacement(row) {
-    const [titleBox, peopleBox, actionBox] = await Promise.all([
+  async function assertMobileUpdatePlacement(row) {
+    assert.ok(await evaluate(`(${updateCell(row)}).contains(${actionGroup(row)})`));
+    const [titleBox, actionBox] = await Promise.all([
       cardBox(row, rowControl(row, 'h2')),
-      cardBox(row, supervisorPeople(row)),
       cardBox(row, actionGroup(row)),
     ]);
-    assert.ok(titleBox[1] + titleBox[3] <= peopleBox[1] + 1 && peopleBox[1] + peopleBox[3] <= actionBox[1] + 1,
-      'Supervisor names sit between task information and progress actions on mobile');
-    assert.ok(Math.abs(peopleBox[0] - actionBox[0]) <= 2, 'Supervisor names and actions align in the mobile content column');
+    assert.ok(titleBox[1] + titleBox[3] <= actionBox[1] + 1, 'Mobile update controls sit below the task title');
   }
   async function openInlineUpdate(row, option) {
     const done = updateButton(row, 'done');
     const working = updateButton(row, 'working');
-    if (role === 'employee' && !employeeChoiceColors) {
-      employeeChoiceColors = await evaluate(`({
-        COMPLETED: getComputedStyle(${done}).backgroundColor,
-        PROGRESS: getComputedStyle(${working}).backgroundColor,
-      })`);
-    }
     const group = actionGroup(row);
     const [doneBox, workingBox] = await Promise.all([boxWithin(group, done), boxWithin(group, working)]);
     const left = Math.min(doneBox[0], workingBox[0]);
@@ -1699,7 +1730,8 @@ scenarios: try {
     const form = updateForm(row, option);
     await wait(`!!(${form}) && !!(${updateNote(row, option)}) && !(${done}) && !(${working})`);
     const editor = await boxWithin(group, form);
-    assert.ok(editor.every((value, index) => Math.abs(value - prior[index]) <= 2),
+    assert.ok(editor.slice(0, 3).every((value, index) => Math.abs(value - prior[index]) <= 2) &&
+      editor[3] >= prior[3] - 2,
       `${option} editor has bounds ${editor}, expected the combined Done and Working bounds ${prior}`);
     assert.equal(await evaluate(`(${updateNote(row, option)})?.getAttribute('aria-label')`),
       option === 'working' ? 'Progress details' : 'Note');
@@ -1710,7 +1742,9 @@ scenarios: try {
       cardBox(row, closeUpdate(row)),
       cardBox(row, saveUpdate(row)),
     ]);
-    assert.ok(sameRow(noteBox, closeBox, saveBox) && noteBox[0] < closeBox[0] && closeBox[0] < saveBox[0]);
+    const centerY = (box) => box[1] + box[3] / 2;
+    assert.ok([closeBox, saveBox].every((box) => Math.abs(centerY(box) - centerY(noteBox)) <= 2) &&
+      noteBox[0] < closeBox[0] && closeBox[0] < saveBox[0]);
   }
   async function closeInlineUpdate(row) {
     await click(closeUpdate(row));
@@ -1742,7 +1776,7 @@ scenarios: try {
     const serialNumber = rowControl(row, '[class*="taskSerial"] [class*="taskNumber"]');
     const help = assistance(row);
     assert.ok(await evaluate(`(() => {
-      const metadata = (${title}).parentElement.querySelector('[class*="taskMeta"]');
+      const metadata = (${title}).parentElement.querySelector(${json(employeeLayout ? '[class*="taskMeta"]' : '[class*="supervisorTaskMeta"]')});
       const serialArea = (${serial});
       const helpButton = (${help});
       return (${deadline})?.parentElement === metadata && ${expectedImportance(row)} && ${noInProgressBadge(row)} &&
@@ -1901,8 +1935,250 @@ scenarios: try {
     await evaluate(
       `sessionStorage.setItem('forwarding-test-role', ${json(next)})`,
     );
+    if (reschedulesOnly || dashboardsOnly) {
+      // Fully end the previous document even when both roles open the same queue URL.
+      await send('Page.navigate', { url: 'about:blank' });
+      await wait("location.href === 'about:blank'");
+    }
     role = next;
     await navigate(path);
+  }
+
+  if (dashboardsOnly) {
+    await dashboard.verify({ navigate, switchRole, viewport, evaluate, wait, until, select, click, enterValue, screenshot, requests, errors });
+    break scenarios;
+  }
+  if (reschedulesOnly) {
+    await navigate('/tasks');
+    await wait('!!(' + activeTab + ')');
+    await reschedules.run({ requests, errors, switchRole, navigate, viewport, screenshot, wait, until,
+      evaluate, select, click, buttonText, openDialog, field, enterValue, tap, pressKey, tab });
+    break scenarios;
+  }
+  if (reportingOnly) {
+    const fixture = reportingFixture;
+    const row = fixture.row;
+    const worker = temporaryForwardRecipient;
+    const radio = (choice) => select(`dialog[open] input[type="radio"][value="${choice}"]`);
+    const edit = rowControl(row, `button[aria-label="Change report collector for ${worker.name}"]`);
+    const dialogButton = (text) => buttonText(openDialog, text);
+    const group = (name) => rowControl(row, `[role="group"][aria-label="Report for ${name}"]`);
+    const own = rowControl(row, `[role="group"][aria-label="Quick update for ${row.title}"]`);
+    const workType = select('select[aria-label="Work type"]');
+    const reportEmployee = select('select[aria-label="Report employee"]');
+    const filterWidths = () => evaluate(`(() => {
+      const toolbar = document.querySelector('section[aria-label="Task search and filters"]');
+      const fields = [toolbar.querySelector('input[type="search"]'), ...['Work type', 'Report employee', 'Shop', 'Department']
+        .map(label => toolbar.querySelector('select[aria-label="' + label + '"]'))];
+      const boxes = fields.map(field => field.getBoundingClientRect());
+      const aligned = boxes.every(box => box.width > 0 && box.top < boxes[0].bottom && box.bottom > boxes[0].top);
+      return { aligned, widths: boxes.map(box => box.width) };
+    })()`);
+    const submit = buttonText(workspace, 'Submit');
+    const dialogFits = `(() => {
+      const rect = document.querySelector('dialog[open]').getBoundingClientRect();
+      return rect.left >= 0 && rect.right <= innerWidth + 1 && rect.top >= 0 && rect.bottom <= innerHeight + 1;
+    })()`;
+    await viewport(375);
+    await navigate('/tasks');
+    await wait(forwardAtTaskEdge(row));
+    await viewport(1366);
+    await wait(`innerWidth === 1366 && ${forwardAtTaskEdge(row)}`);
+    await tap(forwardButton(row));
+    await wait(`!!(${hasCandidate(worker)})`);
+    await tap(hasCandidate(worker));
+    await wait(`!!(${radio(priya.id)}) && (${dialogButton('Forward')}).disabled && ${dialogFits}`);
+    assert.equal(writes(row).length, 0);
+    await screenshot('report-collector-forward-desktop');
+    await viewport(375);
+    await wait(`${mobileWidthFits} && ${dialogFits}`);
+    await wait("!document.getAnimations().some((animation) => animation.playState === 'running' && animation.effect?.getTiming().iterations === 1)");
+    await screenshot('report-collector-forward-mobile');
+    await tap(radio(priya.id));
+    await tap(dialogButton('Forward'));
+    await wait(`(${openDialog})?.innerText.includes(${json(`Task forwarded to ${worker.name}.`)}) && !!(${edit})`);
+    assert.ok(await evaluate(`(${openDialog}).innerText.includes(${json(`Report collector: ${priya.name}`)})`));
+    await screenshot('report-collector-confirmation-mobile');
+    await viewport(1366);
+    await wait(`innerWidth === 1366 && ${dialogFits} && (${openDialog}).innerText.includes(${json(`Report collector: ${priya.name}`)})`);
+    await screenshot('report-collector-confirmation-desktop');
+    assert.deepEqual(writes(row).map(({ body }) => body), [{ temporaryEmployeeId: worker.id, collectorEmployeeId: priya.id }]);
+    await closeDialog();
+    for (const [width, layout] of [[1366, 'desktop'], [375, 'mobile']]) {
+      await viewport(width);
+      await wait(`innerWidth === ${width} && ${forwardAtTaskEdge(row, edit)} && ${temporaryNameCentered(row, worker.name)}`);
+      await wait("!document.getAnimations().some((animation) => animation.playState === 'running' && animation.effect?.getTiming().iterations === 1)");
+      await screenshot('report-collector-task-row-' + layout);
+    }
+    await tap(edit);
+    await wait(`(${radio(priya.id)})?.checked && !!(${radio(meera.id)})`);
+    assert.ok(requests.some(({ path, query }) => path.endsWith('/report-collectors') && query.assignmentId === worker.assignmentId));
+    await tap(radio(meera.id));
+    await tap(dialogButton('Save'));
+    await wait(`(${radio('self')})?.checked && !!(${radio(priya.id)})`);
+    await screenshot('report-collector-reassignment-mobile');
+    await tap(radio(priya.id));
+    await tap(dialogButton('Save'));
+    await wait(`(${openDialog})?.innerText.includes('Could not save the change. Try again.') && (${radio(priya.id)})?.checked`);
+    await tap(dialogButton('Save'));
+    await wait(`(${openDialog})?.innerText.includes('Report collector changed.')`);
+    assert.ok(await evaluate(`(${openDialog}).innerText.includes(${json(`Report collector: ${priya.name}`)})`));
+    const patches = requests.filter(({ method, path }) => method === 'PATCH' && path.endsWith('/report-collector'));
+    assert.deepEqual(patches.map(({ body }) => body), [
+      { revision: 1, collectorEmployeeId: meera.id }, { revision: 2, collectorEmployeeId: priya.id },
+      { revision: 2, collectorEmployeeId: priya.id },
+    ]);
+    await closeDialog();
+    await switchRole('employee', '/tasks');
+    await wait(`!!(${group(worker.name)}) && !(${own}) && !!(${buttonText(group(worker.name), 'Working')})`);
+    for (const [width, layout] of [[1366, 'desktop'], [375, 'mobile']]) {
+      await viewport(width);
+      await wait(`innerWidth === ${width} && ${mobileWidthFits} &&
+        !document.getAnimations().some((animation) => animation.playState === 'running' && animation.effect?.getTiming().iterations === 1)`);
+      assert.ok(await evaluate(`(() => {
+        const task = ${listRow(row)};
+        const date = task.querySelector('time[datetime]');
+        const spans = Array.from(task.querySelectorAll('span'));
+        const badge = spans.find((el) => el.textContent === 'Report');
+        const name = spans.find((el) => el.textContent === ${json(worker.name)});
+        if (!badge || !date || !name || task.querySelectorAll('[data-employee="true"]').length !== 1) return false;
+        const boxes = [date, badge, name].map((el) => el.getBoundingClientRect());
+        const style = getComputedStyle(badge);
+        return parseFloat(style.borderRadius) > 0 && style.backgroundColor !== 'rgba(0, 0, 0, 0)' &&
+          Math.max(...boxes.map((rect) => rect.top)) < Math.min(...boxes.map((rect) => rect.bottom));
+      })()`), 'The report-only task uses one row, with its Report badge and employee name on the date line at ' + width + 'px');
+      assert.ok(await evaluate(`!!(${buttonText(group(worker.name), 'Done')}) && !(${own})`));
+      await screenshot('employee-single-report-' + layout);
+      if (layout === 'desktop') {
+        await wait(`(${reportEmployee})?.options.length === 2`);
+        assert.deepEqual(await evaluate(`Array.from((${reportEmployee}).options, option => option.text)`),
+          ['All temporary employees', worker.name]);
+        await enterValue(workType, 'tasks');
+        await wait(`!(${listRow(row)}) && (${reportEmployee}).disabled && document.body.innerText.includes('No tasks match these filters')`);
+        await enterValue(workType, 'all');
+        await wait(`!!(${group(worker.name)})`);
+      }
+    }
+    await tap(buttonText(group(worker.name), 'Working'));
+    await wait(`!!(${group(worker.name)}).querySelector('textarea')`);
+    await tap(`(${group(worker.name)}).querySelector('button[aria-label="Close update"]')`);
+    fixture.addOwnAssignmentAndSecondReport();
+    await navigate('/tasks');
+    await wait(`!!(${own}) && !!(${group(worker.name)}) && !!(${group(fixture.extra.name)}) && ${mobileWidthFits}`);
+    assert.equal(await evaluate(`document.querySelectorAll('ul[aria-label="Tasks"] > li').length`), 1);
+    assert.ok(await evaluate(`(${submit})?.disabled`));
+    await screenshot('employee-reporting-tasks-mobile');
+    for (const [width, layout] of [[1366, 'desktop'], [375, 'mobile']]) {
+      await viewport(width);
+      await wait(`innerWidth === ${width} && ${mobileWidthFits}`);
+      if (layout === 'mobile') await tap(buttonText('document', 'View filters'));
+      await wait(`(${reportEmployee})?.options.length === 3 && (${workType})?.value === 'all'`);
+      assert.ok(await evaluate(`!document.querySelector('button[title="Due today"]')`));
+      assert.deepEqual(await evaluate(`Array.from((${workType}).options, option => option.text)`), ['All', 'Tasks', 'Reports']);
+      assert.deepEqual(await evaluate(`Array.from((${reportEmployee}).options, option => option.text)`),
+        ['All temporary employees', worker.name, fixture.extra.name]);
+      const initialWidths = await filterWidths();
+      assert.ok(initialWidths.widths[1] < initialWidths.widths[2], 'The short work-type control uses less space than the report employee control');
+      if (layout === 'desktop') {
+        assert.ok(initialWidths.aligned, 'Search and the four desktop filters share one row');
+        await viewport(1024);
+        await wait(`innerWidth === 1024 && ${mobileWidthFits}`);
+        assert.ok((await filterWidths()).aligned, 'Search and the filters share a row at the desktop breakpoint');
+        await viewport(width);
+        await wait(`innerWidth === ${width}`);
+      }
+      await enterValue(reportEmployee, fixture.extra.id);
+      await wait(`(${workType}).value === 'reports' && !(${own}) && !(${group(worker.name)}) && !!(${group(fixture.extra.name)})`);
+      assert.ok(requests.some(({ path, query }) => path === '/api/tasks' && query.workType === 'reports' && query.reportPersonId === fixture.extra.id));
+      if (layout === 'desktop') {
+        const longer = await filterWidths();
+        assert.ok(longer.aligned && longer.widths[2] > initialWidths.widths[2], 'A longer employee name expands its field on the search row');
+        for (const index of [3, 4]) {
+          assert.ok(longer.widths[index] >= initialWidths.widths[index] - 1, 'Selecting a long employee name keeps the shop and department labels readable');
+        }
+      }
+      await screenshot('employee-work-type-and-report-employee-' + layout);
+      await enterValue(reportEmployee, '');
+      await wait(`!(${own}) && !!(${group(worker.name)}) && !!(${group(fixture.extra.name)})`);
+      await enterValue(reportEmployee, worker.id);
+      await wait(`(${reportEmployee}).value === ${json(worker.id)} && !(${group(fixture.extra.name)})`);
+      await enterValue(workType, 'tasks');
+      await wait(`(${reportEmployee}).value === '' && (${reportEmployee}).disabled &&
+        !!(${own}) && !(${group(worker.name)}) && !(${group(fixture.extra.name)})`);
+      assert.ok(requests.some(({ path, query }) => path === '/api/tasks' && query.workType === 'tasks' && !query.reportPersonId));
+      await enterValue(workType, 'reports');
+      await wait(`!(${reportEmployee}).disabled && !(${own}) && !!(${group(worker.name)}) && !!(${group(fixture.extra.name)})`);
+      await tap(buttonText('document', 'Clear filters'));
+      await wait(`(${workType}).value === 'all' && !!(${own}) && !!(${group(worker.name)}) && !!(${group(fixture.extra.name)})`);
+      if (layout === 'mobile') await tap(buttonText('document', 'Close'));
+    }
+    const bell = select('button[aria-label^="Notifications"],button[aria-label^="Assistance notifications"]');
+    const unread = select('ul[aria-label="Unread reporting notifications"]');
+    await tap(bell);
+    await wait(`(${unread})?.innerText.includes('Please collect this report.') &&
+      (${unread})?.innerText.includes('You no longer need to collect this report.') && ${mobileWidthFits}`);
+    await screenshot('employee-reporting-notifications-mobile');
+    const beforeMark = await evaluate(`(${unread}).querySelectorAll('li').length`);
+    await tap(`(${unread}).querySelector('button[title="Mark as read"]')`);
+    await wait(`(${unread})?.querySelectorAll('li').length === ${beforeMark - 1}`);
+    await tap(bell);
+    await viewport(1366);
+    await wait(`innerWidth === 1366 && !!(${group(worker.name)})`);
+    await screenshot('employee-reporting-tasks-desktop');
+    await tap(bell);
+    await wait(`(${unread})?.getClientRects().length`);
+    await screenshot('employee-reporting-notifications-desktop');
+    await tap(bell);
+
+    // A notice received with My Tasks already open must revoke just that collector's actions.
+    const target = fixture.reports.get(worker.assignmentId);
+    fixture.move(target, meera);
+    await evaluate("window.dispatchEvent(new Event('focus'))");
+    await wait(`!(${group(worker.name)}) && !!(${own}) && !!(${group(fixture.extra.name)})`);
+    fixture.move(target, priya);
+    await evaluate("window.dispatchEvent(new Event('focus'))");
+    await wait(`!!(${group(worker.name)})`);
+    const data = [
+      [own, 'own', 'Working', 'My own box count', 'owned.png', replacementPng],
+      [group(worker.name), worker.assignmentId, 'Working', 'Checked the first delivery', 'collected.png', evidencePng],
+      [group(fixture.extra.name), fixture.extra.assignmentId, 'Done', 'Checked the second delivery', null, null],
+    ];
+    for (const [control, key, label, note, filename, bytes] of data) {
+      await wait(`(${buttonText(control, label)})?.disabled === false`);
+      await tap(buttonText(control, label));
+      const noteField = `(${control})?.querySelector('textarea')`;
+      await wait(`!!(${noteField})`);
+      await enterValue(noteField, note);
+      if (filename) await selectProgressPhoto(`(${control}).querySelector('input[type=file]:not([capture])')`, filename, bytes);
+      await tap(`(${control}).querySelector('button[aria-label="Save update"]')`);
+      await until(() => fixture.evidence.get(key)?.note === note, 'Saved evidence on ' + key);
+      const expectedPath = '/api/tasks/' + row.id + (key === 'own' ? '' : '/temporary-assignments/' + key) + '/progress';
+      const saved = requests.find(({ path, body }) => path === expectedPath && body?.note === note);
+      assert.equal(saved?.body.action, label === 'Working' ? 'PROGRESS' : 'COMPLETED');
+      if (filename) assert.deepEqual(saved.body.photo, photoPayload(filename, bytes));
+    }
+    await wait(`(${submit})?.disabled === false`);
+    await screenshot('employee-collected-report-before-submit');
+    fixture.cacheSupervisorList();
+    await tap(submit);
+    await until(() => requests.some(({ path, method, finished }) => path === dailySubmitPath && method === 'POST' && finished),
+      'The daily submission finished');
+    await wait(`(${submit})?.disabled && ${bodyText('Your updates are auto saved. Thank you!')} && !!(${group(worker.name)}) && !(${buttonText(group(worker.name), 'Working')})`);
+    await switchRole('supervisor', '/tasks');
+    // A Supervisor may still have the pre-submission list on screen when the Employee submits.
+    await wait(`!!(${edit})`);
+    await tap(edit);
+    await wait(`(${radio(priya.id)})?.checked`);
+    fixture.resumeSupervisorList();
+    await tap(radio('self'));
+    await tap(dialogButton('Save'));
+    await wait(`(${openDialog})?.innerText.includes('Report already submitted.') && !(${radio('self')})`);
+    await closeDialog();
+    await wait(`!!(${listRow(row)}) && !(${edit})`);
+    assert.equal(requests.filter(({ method, path }) => method === 'POST' && path === dailySubmitPath).length, 1);
+    assert.deepEqual(errors, []);
+    console.log('PASS: reporting choice, revision conflicts, assignment-specific employee updates and photos, daily submission, and reporting notifications.');
+    break scenarios;
   }
 
   if (temporaryForwardOnly) {
@@ -1920,7 +2196,7 @@ scenarios: try {
       (${preview})?.innerText.includes(${json(note)})`;
     const temporaryLabel = `(${recipientName})?.innerText.replace(/\\s+/g, ' ').trim() === ${json(`${recipient.name} Temporary`)} &&
       ${temporaryBadge(recipientName)} && ${visibleForwardedBadgeCount(row)} === 1`;
-    const readyToUpdate = `${temporaryLabel} && !!(${recipientActions}) &&
+    const readyToUpdate = `${temporaryLabel} && ${temporaryNameCentered(row, recipient.name)} && !!(${recipientActions}) &&
       (${buttonText(recipientActions, 'Done')})?.disabled === false &&
       (${buttonText(recipientActions, 'Working')})?.disabled === false &&
       !(${actionGroup(row)}) && !(${forwardButton(row)}) && ${mobileWidthFits}`;
@@ -1944,9 +2220,17 @@ scenarios: try {
     assert.ok(temporaryCandidateReads.some(({ query, scope, finished }) => query.q === 'Casey' && scope === row.companyId && finished));
     await screenshot('supervisor-temporary-forward-picker-mobile');
     await tap(candidateButton);
+    const selfChoice = select('dialog[open] input[type="radio"][value="self"]');
+    const confirmForward = buttonText(openDialog, 'Forward');
+    await wait(`!!(${selfChoice}) && (${confirmForward})?.disabled`);
+    assert.equal(writes(row).length, 0);
+    await tap(selfChoice);
+    await tap(confirmForward);
     await wait(`(${openDialog})?.innerText.includes(${json(`Task forwarded to ${recipient.name}.`)}) && ${readyToUpdate}`);
+    assert.ok(await evaluate(`(${openDialog}).innerText.includes(${json(`Report collector: ${supervisor.name}`)})`));
+    await screenshot('self-report-collector-confirmation-mobile');
     assert.deepEqual(writes(row).map(({ body, scope }) => ({ body, scope })), [
-      { body: { temporaryEmployeeId: recipient.id }, scope: row.companyId },
+      { body: { temporaryEmployeeId: recipient.id, collectorEmployeeId: null }, scope: row.companyId },
     ]);
     await closeDialog();
     assert.ok(await evaluate(`!(${preview})`), 'The task has no saved update after forwarding');
@@ -2118,6 +2402,16 @@ scenarios: try {
   }
 
   const progressHistoryList = select('ol[aria-label="Progress updates"]');
+  if (temporaryReviewOnly) {
+    assert.ok(adminHierarchyOnly || hierarchyOnly, 'Choose the Supervisor or Admin hierarchy fixture');
+    const original = adminHierarchyOnly ? adminForwardedReview : hierarchyPriya;
+    const items = adminHierarchyOnly ? adminCompanyReviews.get(company.id) : hierarchyItems;
+    const reports = addTemporaryReviewItems(items, original);
+    await verifyTemporaryReview({ role, original, reports, companyId: company.id, requests, errors,
+      viewport, navigate, evaluate, wait, tap, enterValue, until, send, screenshot });
+    console.log(`PASS: ${role} reviews independent employee and temporary reports, opens the original photo, and returns the selected evidence on desktop and mobile.`);
+    break scenarios;
+  }
   if (adminHierarchyOnly) {
     const card = (id) => select('[data-admin-review-item="' + id + '"]');
     const employee = (item) => '(' + card(item.id) + ')?.querySelector("[data-admin-update=employee]")';
@@ -2402,9 +2696,9 @@ scenarios: try {
       !(${approveAction}) && ${mobileWidthFits}`),
     'Supervisor-assigned and forwarded rows show compact, separate Employee updates and their submission age');
     assert.ok(await evaluate(compactDueDates), 'Mobile dates align beside Important and Forwarded badges');
-    assert.ok(await evaluate(`${mobileSupervisorStack(hierarchyRetainedTask, ['Assistance', 'Forward task', 'Open task'])} &&
+    assert.ok(await evaluate(`${forwardAtTaskEdge(hierarchyRetainedTask)} && ${mobileSupervisorStack(hierarchyRetainedTask, ['Assistance', 'Open task'])} &&
       ${mobileSupervisorStack(hierarchyForwardedTask, ['Open task'])} && ${mobileSupervisorStack(hierarchyTemporaryTask, ['Edit task'])}`),
-    'Mobile task icons stack evenly below the row number with 44px-wide touch targets');
+    'Mobile Forward sits at the Task edge while the other icons stack below the row number');
     assert.ok(await evaluate(`${mobileChoiceSizing(actionGroup(hierarchyRetainedTask))} && ${mobileChoiceSizing(temporaryGroup)}`),
       'Mobile Done and Working use 16px labels without horizontal overflow');
     const retainedMeta = rowControl(hierarchyRetainedTask, '[class*="supervisorTaskMeta"]');
@@ -2843,8 +3137,8 @@ scenarios: try {
     (${taskStatusBadge(supervisorDone)})?.innerText.includes('Completed') && !(${listRow(handoff)})`);
   await click(activeTab);
   await wait(`!!(${listRow(handoff)})`);
-  await wait(taskLocationLine(handoff, `${dispatchShop.name} · ${dispatch.name}`));
-  assert.ok(await evaluate(`${taskLocationLine(denied, dispatchShop.name)} && ${taskLocationLine(legacy, packing.name)} &&
+  assert.ok(await evaluate(`!(${taskLocationLine(handoff, `${dispatchShop.name} · ${dispatch.name}`)}) &&
+    !(${taskLocationLine(denied, dispatchShop.name)}) && !(${taskLocationLine(legacy, packing.name)}) &&
     !document.querySelector('ul[aria-label="Tasks"]').innerText.includes('Reference ID:')`));
   await assertSupervisorControls(handoff, denied);
   await assertDetailActionLayout(denied, 'Open task');
@@ -2858,8 +3152,8 @@ scenarios: try {
   await screenshot('supervisor-detail-actions-mobile');
   await viewport(1366);
   await evaluate(`window.scrollTo({ top: 0, behavior: 'instant' })`);
-  assert.ok(await evaluate(`${supervisorPerson(progressTask, 'Assigned by', progressTask.originalAssignerName)} &&
-    ${supervisorPerson(handoff, 'Assigned by', handoff.assignedByName)}`), 'Supervisor cards show the bold original assigner or recorded assigner');
+  assert.ok(await evaluate(`!(${listRow(progressTask)}).innerText.includes('Assigned by:') &&
+    !(${listRow(handoff)}).innerText.includes('Assigned by:')`), 'Supervisor cards omit the assigner line');
   assert.ok(
     await evaluate(
       `${noStartAction} && ${noInProgressBadge(legacy)} && ${noInProgressBadge(handoff)}`,
@@ -3022,8 +3316,7 @@ scenarios: try {
   await wait(forwardedRecipientLabel(handoff, priya.name));
   assert.ok(await evaluate(`${visibleForwardedBadgeCount(handoff)} === 1 && !(${supervisorStatusIsVisible(handoff)}) &&
     (${activeTab})?.getAttribute('aria-selected') === 'true'`), 'Mobile active handoff shows just one Forwarded badge');
-  assert.ok(await evaluate(supervisorPerson(progressTask, 'Assigned by', progressTask.originalAssignerName)));
-  await assertMobilePeoplePlacement(progressTask);
+  await assertMobileUpdatePlacement(progressTask);
   await evaluate(`(${listRow(handoff)}).scrollIntoView({ block: 'nearest', behavior: 'instant' })`);
   await screenshot('supervisor-forwarded-status-mobile');
   await assertTaskCardLayout(progressTask);
@@ -3031,7 +3324,7 @@ scenarios: try {
   assert.ok(await evaluate(`(${saveUpdate(progressTask)})?.disabled`));
   await closeInlineUpdate(progressTask);
   await viewport(375);
-  await assertMobilePeoplePlacement(mobileTask);
+  await assertMobileUpdatePlacement(mobileTask);
   await assertSupervisorControls(mobileTask, handoff, true);
   await evaluate(`(${listRow(mobileTask)}).scrollIntoView({ block: 'center', behavior: 'instant' })`);
   await screenshot('supervisor-task-layout-mobile');
@@ -3114,20 +3407,7 @@ scenarios: try {
 
   await send('Emulation.setTouchEmulationEnabled', { enabled: false });
   await viewport(1440);
-  await navigate('/dashboard');
-  const workload = select('section[aria-label="My priority tasks"]');
-  await wait(`(${workload})?.innerText.includes('FORWARDED')`);
-  const teamWorkload = select('section[aria-label="Team priority tasks"]');
-  await wait(
-    `(${teamWorkload})?.innerText.includes(${json(undatedTeamTask.title)})`,
-  );
-  const teamRows = await evaluate(
-    `Array.from((${teamWorkload}).querySelectorAll('li'), (row) => row.innerText)`,
-  );
-  assert.match(teamRows[0], /Dated team work/);
-  assert.match(teamRows[1], /Undated team work/);
-  assert.match(teamRows[1], /No deadline/);
-  await click(select('a[href="/tasks?taskId=progress"]'));
+  await navigate('/tasks?taskId=progress');
   await wait(
     `location.search.includes('taskId=progress') && !!(${listRow(progressTask)})`,
   );
@@ -3202,10 +3482,9 @@ scenarios: try {
   assert.ok(await evaluate(dailyCount('25/28')));
   await enterValue(listSearch, '');
   await click(buttonText('document', 'View filters'));
-  const dueToday = select('dialog[open] button[title="Due today"]');
-  await wait(`!!(${dueToday})`);
-  await click(dueToday);
+  await wait(`!!(${openDialog}) && !document.querySelector('button[title="Due today"]')`);
   await click(buttonText(openDialog, 'Close'));
+  await enterValue(listSearch, 'No matching employee task');
   await wait(bodyText('No tasks match these filters'));
   assert.ok(await evaluate(dailyCount('25/28')));
   await navigate('/tasks?taskId=' + employeeDone.id);

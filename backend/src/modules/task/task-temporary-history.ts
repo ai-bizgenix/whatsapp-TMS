@@ -7,6 +7,10 @@ import {
 } from '../core/database-page';
 import type { WorkScope } from '../core/core.service';
 import { temporaryAssignmentSupervisor } from './task-visibility';
+import {
+  effectiveAssignmentDue,
+  unfrozenAssignment,
+} from './task-reschedule-visibility';
 
 const progressKinds = `p.source = 'WEB' AND p.kind IN ('PROGRESS', 'COMPLETED', 'INCOMPLETE')`;
 const progressFields = `p.id, p.assignment_id AS "assignmentId", p.kind::text AS action,
@@ -41,9 +45,13 @@ export async function temporaryEmployeeTaskPage(
   scope: WorkScope,
   employeeId: string,
   query: PageQuery,
+  reschedulesAvailable = false,
 ) {
   const pagination = readPagination(query) ?? { page: 1, perPage: 25 };
   const parameters = [scope.companyId, employeeId, scope.employeeId];
+  const available = reschedulesAvailable
+    ? `AND ${unfrozenAssignment('a')}`
+    : '';
   const [summary]: {
     totalTasks: number;
     completedTasks: number;
@@ -60,9 +68,9 @@ export async function temporaryEmployeeTaskPage(
      )
      SELECT count(*)::int AS "totalTasks",
        count(*) FILTER (WHERE a.status = 'COMPLETED')::int AS "completedTasks",
-       count(*) FILTER (WHERE a.unassigned_at IS NULL AND a.status = 'IN_PROGRESS'
+       count(*) FILTER (WHERE a.unassigned_at IS NULL AND a.status = 'IN_PROGRESS' ${available}
          AND latest.kind IS DISTINCT FROM 'INCOMPLETE')::int AS "inProgressTasks",
-       count(*) FILTER (WHERE a.unassigned_at IS NULL AND a.status <> 'COMPLETED')::int AS "remainingTasks",
+       count(*) FILTER (WHERE a.unassigned_at IS NULL AND a.status <> 'COMPLETED' ${available})::int AS "remainingTasks",
        count(*) FILTER (WHERE a.unassigned_at IS NULL)::int AS "activeTasks",
        count(*) FILTER (WHERE a.unassigned_at IS NOT NULL)::int AS "historicalTasks",
        (SELECT count(DISTINCT a.task_id)::int FROM public.task_assignments a
@@ -75,13 +83,17 @@ export async function temporaryEmployeeTaskPage(
   const page = await databasePage(
     manager,
     `WITH owned AS (${ownedAssignments}), roster AS (
-       SELECT a.task_id, jsonb_agg(jsonb_build_object(
+       SELECT a.task_id,
+         ${reschedulesAvailable ? `(array_agg(${effectiveAssignmentDue('a', 'task')} ORDER BY (a.unassigned_at IS NULL) DESC, a.assigned_at DESC, a.id DESC))[1] AS due,` : ''}
+         jsonb_agg(jsonb_build_object(
          'id', a.id, 'assignmentType', a.assignment_type, 'assignedByUserId', a.assigned_by_user_id,
          'assignedByName', assigner.display_name, 'assignedSupervisorName', supervisor.display_name,
          'assignedAt', a.assigned_at, 'unassignedAt', a.unassigned_at, 'status', a.status,
          'latestProgress', to_jsonb(latest)
+         ${reschedulesAvailable ? `, 'dueDate', ${effectiveAssignmentDue('a', 'task')}, 'frozen', NOT (${unfrozenAssignment('a')})` : ''}
        ) ORDER BY a.assigned_at, a.id) AS assignments
        FROM owned a
+       ${reschedulesAvailable ? 'JOIN public.tasks task ON task.company_id = a.company_id AND task.id = a.task_id' : ''}
        JOIN public.users assigner ON assigner.id = a.assigned_by_user_id
        LEFT JOIN public.users supervisor ON supervisor.id = a.supervisor_id
        LEFT JOIN LATERAL (SELECT ${progressFields} ${recentProgress}) latest ON true
@@ -90,7 +102,7 @@ export async function temporaryEmployeeTaskPage(
      SELECT t.id, t.reference_id AS "referenceId", t.title, t.description,
        t.company_id AS "companyId", $4::text AS "companyName", t.status,
        t.department_id AS "departmentId", d.name AS "departmentName", t.shop_id AS "shopId",
-       t.created_at AS "createdAt", t.due_at AS "dueDate", roster.assignments AS "temporaryEmployeeAssignments"
+       t.created_at AS "createdAt", ${reschedulesAvailable ? 'roster.due' : 't.due_at'} AS "dueDate", roster.assignments AS "temporaryEmployeeAssignments"
      FROM roster
      JOIN public.tasks t ON t.id = roster.task_id
      LEFT JOIN public.departments d ON d.company_id = t.company_id AND d.id = t.department_id

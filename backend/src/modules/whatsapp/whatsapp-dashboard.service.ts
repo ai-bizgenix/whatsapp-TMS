@@ -9,6 +9,10 @@ import { id, type Actor, type WorkScope } from '../core/core.service';
 import { databasePage, type DatabasePage } from '../core/database-page';
 import { TaskService } from '../task/task.service';
 import {
+  effectiveAssignmentDue,
+  unfrozenAssignment,
+} from '../task/task-reschedule-visibility';
+import {
   cursorBinding,
   validatePagination,
   type DashboardPagination,
@@ -466,6 +470,7 @@ export class WhatsAppDashboardService {
           : 'team'
         : undefined;
     const base = await this.tasks.dashboardReadQuery(manager, scope, work);
+    const reschedules = base.reschedulesAvailable;
     const parameters: unknown[] = [...base.parameters];
     const bind = (value: unknown) => {
       parameters.push(value);
@@ -492,6 +497,7 @@ export class WhatsAppDashboardService {
         JOIN public.company_memberships recipient ON recipient.company_id = current_assignment.company_id AND recipient.employee_id = current_assignment.employee_id
         WHERE current_assignment.company_id = visible."companyId" AND current_assignment.task_id = visible.id
           AND current_assignment.unassigned_at IS NULL AND current_assignment.assigned_by_user_id = ${bind(actor.id)}::uuid
+          ${reschedules ? `AND ${unfrozenAssignment('current_assignment')}` : ''}
           AND current_assignment.employee_id = ANY(visible."assignedEmployeeIds") AND recipient.role = 'EMPLOYEE')`);
     }
     if (view === 'FROM_ADMIN' || view === 'FROM_SUPERVISOR') {
@@ -502,13 +508,14 @@ export class WhatsAppDashboardService {
         JOIN public.users assigning_user ON assigning_user.id = assigner.user_id AND assigning_user.role = assigner.role
         WHERE current_assignment.company_id = visible."companyId" AND current_assignment.task_id = visible.id
           AND current_assignment.unassigned_at IS NULL AND current_assignment.employee_id = ${bind(scope.employeeId)}::uuid
+          ${reschedules ? `AND ${unfrozenAssignment('current_assignment')}` : ''}
           AND assigner.role = ${bind(view === 'FROM_ADMIN' ? 'ADMIN' : 'SUPERVISOR')}::public.application_role)`);
     }
     return {
       sql: `SELECT visible.id, visible."referenceId", visible.title, visible.description,
         visible."companyId", visible."companyName", visible."departmentId", visible."departmentName",
         d.subcategory_id AS "subcategoryId", subcategory.name AS "subcategoryName", visible.status,
-        visible."createdAt", visible."dueDate", visible."creatorId", visible."creatorName",
+        visible."createdAt", ${reschedules && view === 'ASSIGNED_TASKS' ? 'roster.due_at AS "dueDate"' : 'visible."dueDate"'}, visible."creatorId", visible."creatorName",
         visible."originalAssignerId", visible."originalAssignerName",
         roster.ids AS "assignedEmployeeIds", roster.people AS assignments
         FROM (${base.sql}) visible
@@ -516,17 +523,26 @@ export class WhatsAppDashboardService {
         LEFT JOIN public.subcategories subcategory ON subcategory.company_id = d.company_id AND subcategory.id = d.subcategory_id
         CROSS JOIN LATERAL (
           SELECT COALESCE(array_agg(a.employee_id ORDER BY e.name, a.id), ARRAY[]::uuid[]) AS ids,
+            ${
+              reschedules
+                ? `COALESCE(min(${effectiveAssignmentDue('a', 't')}) FILTER (WHERE a.status = 'IN_PROGRESS'),
+              min(${effectiveAssignmentDue('a', 't')})) AS due_at,`
+                : ''
+            }
             COALESCE(jsonb_agg(jsonb_build_object(
               'assignmentId', a.id, 'employeeId', a.employee_id, 'employeeName', e.name,
               'assignedById', a.assigned_by_user_id, 'assignedByName', actor.display_name,
               'assignedByRole', membership.role, 'status', a.status
+              ${reschedules ? `, 'dueDate', ${effectiveAssignmentDue('a', 't')}` : ''}
             ) ORDER BY e.name, a.id), '[]'::jsonb) AS people
           FROM public.task_assignments a
+          ${reschedules ? 'JOIN public.tasks t ON t.company_id = a.company_id AND t.id = a.task_id' : ''}
           JOIN public.employees e ON e.company_id = a.company_id AND e.id = a.employee_id
           JOIN public.users actor ON actor.id = a.assigned_by_user_id
           LEFT JOIN public.company_memberships membership ON membership.company_id = a.company_id
             AND membership.user_id = actor.id AND membership.role = actor.role
           WHERE a.company_id = visible."companyId" AND a.task_id = visible.id AND a.unassigned_at IS NULL
+            ${reschedules ? `AND ${unfrozenAssignment('a')}` : ''}
             AND a.employee_id = ANY(visible."assignedEmployeeIds")
             ${
               view === 'ASSIGNED_TASKS'

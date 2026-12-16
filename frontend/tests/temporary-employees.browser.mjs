@@ -152,6 +152,7 @@ function fixture(request, url) {
     eligibleTaskCount: 0, updatedTaskCount: 0, pendingTaskCount: 0, canSubmit: false, receipt: null, latestUpdates: [],
   }];
   if (route === '/tasks/hierarchy') return [200, { items: [], retainedTasks: [], report: null }];
+  if (route === '/tasks/report-people') return [200, []];
   const showManagedTask = () => ({ ...managedTask, temporaryEmployees: [{
     id: managed.id, name: managed.name, active: managed.isActive, assignmentId: managedAssignmentId,
     assignmentType: 'TEMPORARY', status: managedTask.status, assignedSupervisorName: users.supervisor.name,

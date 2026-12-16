@@ -1,6 +1,7 @@
 'use client';
 
 import {
+  Fragment,
   useEffect,
   useId,
   useRef,
@@ -24,7 +25,8 @@ import { showWarningToast } from '../app/lib/customToast';
 import { useCompanies } from '../app/companies/company-workspace';
 import { CompanyPicker } from './CompanyPicker';
 import { BrandedLoader } from './BrandedLoader';
-import { useTaskDeletionNotifications } from './useTaskDeletionNotifications';
+import { useTaskNotifications } from './useTaskNotifications';
+import { rescheduleNoticeHref } from './task-notification-inbox';
 
 const navigationId = 'workspace-navigation';
 const desktopLayout = '(min-width: 64rem)';
@@ -247,8 +249,11 @@ export function DashboardTopbar({
   const canReadNotifications = canAccessWorkspaceSection('assistance', roles);
   const unreadNotifications = canReadNotifications ? notifications : undefined;
   const primaryRole = isAdminRole(roles) ? 'ADMIN' : roles[0];
-  const notices = useTaskDeletionNotifications(primaryRole === 'SUPERVISOR' || primaryRole === 'EMPLOYEE', notificationOpen);
-  const taskUnreadCount = notices.data?.unread ?? 0;
+  const taskRecipient = primaryRole === 'SUPERVISOR' || primaryRole === 'EMPLOYEE';
+  const deletions = useTaskNotifications('deletion', taskRecipient, notificationOpen);
+  const reports = useTaskNotifications('reporting', primaryRole === 'EMPLOYEE', notificationOpen);
+  const reschedules = useTaskNotifications('reschedule', taskRecipient, notificationOpen);
+  const taskUnreadCount = (deletions.data?.unread ?? 0) + (reports.data?.unread ?? 0) + (reschedules.data?.unread ?? 0);
   const unreadCount = (unreadNotifications?.unread ?? 0) + taskUnreadCount;
   const roleLabel = primaryRole ? formatRoleName(primaryRole) : undefined;
   const avatarInitials =
@@ -376,25 +381,49 @@ export function DashboardTopbar({
               </button>
               <div id={notificationId} hidden={!notificationOpen}
                 className="workspace-popover absolute top-full right-0 z-10 mt-2 max-h-[calc(100dvh-var(--workspace-header-height)-1rem)] w-[min(20rem,calc(100vw-2rem))] overflow-y-auto p-1.5">
-                {notices.error ? <p role="status" className="px-2.5 py-2 text-sm text-[var(--muted)]">{notices.error}</p> : null}
-                {notices.data?.previews.length ? (
-                  <ul aria-label="Unread task deletion notifications">
-                    {notices.data.previews.map((notice) => (
-                      <li key={notice.id} className="flex items-start gap-2 px-2.5 py-1.5 text-sm">
-                        <p className="min-w-0 flex-1 py-1 [overflow-wrap:anywhere]">
-                          <strong className="block text-[var(--text)]">{notice.taskTitle}</strong>
-                          <span className="text-xs text-[var(--muted)]">Deleted by {notice.actorRole === 'ADMIN' ? 'Admin' : 'Supervisor'}</span>
-                        </p>
-                        <button type="button" className="workspace-icon-button min-h-11 min-w-11 shrink-0" title="Mark as read"
-                          aria-label={`Mark deletion notification for ${notice.taskTitle} as read`} disabled={Boolean(notices.marking)}
-                          onClick={async () => {
-                            if (await notices.markRead(notice)) notificationButtonRef.current?.focus({ preventScroll: true });
-                          }}>
-                          <CheckIcon aria-hidden="true" className="size-4 text-[var(--workspace-primary)]" />
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
+                {([
+                  ['deletion', 'Unread task deletion notifications', deletions],
+                  ['reporting', 'Unread reporting notifications', reports],
+                  ['reschedule', 'Unread reschedule notifications', reschedules],
+                ] as const).map(([kind, label, notices]) => (
+                  <Fragment key={kind}>
+                    {notices.error ? <p role="status" className="px-2.5 py-2 text-sm text-[var(--muted)]">{notices.error}</p> : null}
+                    {notices.data?.previews.length ? (
+                      <ul aria-label={label}>
+                        {notices.data.previews.map((notice) => (
+                          <li key={notice.id} className="flex items-start gap-2 px-2.5 py-1.5 text-sm">
+                            {'requestId' in notice ? <div className="min-w-0 flex-1 py-1 [overflow-wrap:anywhere]">
+                              <Link href={rescheduleNoticeHref(notice)} onNavigate={() => setNotificationOpen(false)}
+                                aria-label={`Open Freeze Tasks request for ${notice.taskTitle}`}
+                                className="font-semibold text-[var(--workspace-primary)] underline underline-offset-2">
+                                {notice.taskTitle}
+                              </Link>
+                              <span className="block text-xs font-semibold text-[var(--muted)]">
+                                {notice.kind === 'ADMIN_RETURN' ? 'Returned by Admin' : 'Message from Supervisor'}
+                              </span>
+                              {sharedCompanyAccess ? <span className="block text-xs text-[var(--muted)]">
+                                {account.memberships?.find(({ companyId }) => companyId === notice.companyId)?.companyName}
+                              </span> : null}
+                              <span className="block whitespace-pre-wrap text-sm text-[var(--text)]">{notice.message}</span>
+                            </div> : <p className="min-w-0 flex-1 py-1 [overflow-wrap:anywhere]">
+                              <strong className="block text-[var(--text)]">{notice.taskTitle}</strong>
+                              <span className="text-xs text-[var(--muted)]">{notice.message}</span>
+                            </p>}
+                            <button type="button" className="workspace-icon-button min-h-11 min-w-11 shrink-0" title="Mark as read"
+                              aria-label={`Mark ${kind} notification for ${notice.taskTitle} as read`} disabled={Boolean(notices.marking)}
+                              onClick={async () => {
+                                if (await notices.markRead(notice)) notificationButtonRef.current?.focus({ preventScroll: true });
+                              }}>
+                              <CheckIcon aria-hidden="true" className="size-4 text-[var(--workspace-primary)]" />
+                            </button>
+                          </li>
+                        ))}
+                      </ul>
+                    ) : null}
+                  </Fragment>
+                ))}
+                {taskRecipient && !reschedules.data && !reschedules.error ? (
+                  <p role="status" className="px-2.5 py-2 text-sm text-[var(--muted)]">Loading reschedule notifications…</p>
                 ) : null}
                 {notificationError ? <p role="status" className="px-2.5 py-2 text-sm text-[var(--muted)]">Could not refresh assistance notifications.</p> : null}
                 {unreadNotifications?.previews.length ? (

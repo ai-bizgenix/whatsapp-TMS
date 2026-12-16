@@ -2,6 +2,7 @@
 
 import { useEffect, useId, useRef, useState } from 'react';
 import { PaginationBar } from '../../components/PaginationBar';
+import type { ReportingAssignment } from '../dashboard/types';
 import { ApiError } from '../lib/api';
 import { AssistanceMessageForm } from './AssistanceMessageForm';
 import { AssistanceThread } from './AssistanceThread';
@@ -9,8 +10,8 @@ import { assistanceApi, type AssistanceConversation, type AssistancePagination, 
 
 type TaskOptions = AssistancePagination & { recipients: Recipient[]; conversations: AssistanceConversation[] };
 
-export function TaskAssistance({ taskId, title, companyId, onClose }: {
-  taskId: string; title: string; companyId?: string; onClose: () => void;
+export function TaskAssistance({ taskId, title, report, companyId, onClose }: {
+  taskId: string; title: string; report?: ReportingAssignment; companyId?: string; onClose: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const labelId = useId();
@@ -21,6 +22,7 @@ export function TaskAssistance({ taskId, title, companyId, onClose }: {
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<ConversationLink | null>();
   const path = '/tasks/' + encodeURIComponent(taskId);
+  const reportingAssignmentId = report?.assignmentId;
 
   useEffect(() => {
     const element = dialog.current;
@@ -29,7 +31,9 @@ export function TaskAssistance({ taskId, title, companyId, onClose }: {
 
   useEffect(() => {
     const request = new AbortController();
-    void assistanceApi<TaskOptions>(path + '?page=' + page, companyId, { signal: request.signal }).then((result) => {
+    const query = new URLSearchParams({ page: String(page) });
+    if (reportingAssignmentId) query.set('reportingAssignmentId', reportingAssignmentId);
+    void assistanceApi<TaskOptions>(path + '?' + query, companyId, { signal: request.signal }).then((result) => {
       if (request.signal.aborted) return;
       setOptions(result);
       setRequestedPage(page);
@@ -38,12 +42,12 @@ export function TaskAssistance({ taskId, title, companyId, onClose }: {
       if (!request.signal.aborted) setError(failure instanceof Error ? failure.message : 'Could not load assistance for this task.');
     });
     return () => request.abort();
-  }, [attempt, companyId, page, path]);
+  }, [attempt, companyId, page, path, reportingAssignmentId]);
 
   async function create(message: string, recipientId: string) {
     try {
       const conversation = await assistanceApi<ConversationLink>(path, companyId, {
-        method: 'POST', body: JSON.stringify({ message, recipientId }),
+        method: 'POST', body: JSON.stringify({ message, recipientId, reportingAssignmentId }),
       });
       setSelected(conversation);
       setAttempt((current) => current + 1);
@@ -64,6 +68,7 @@ export function TaskAssistance({ taskId, title, companyId, onClose }: {
         <div>
           <h2 id={labelId} className="text-lg font-semibold">Task assistance</h2>
           <p className="text-sm text-[var(--muted)] [overflow-wrap:anywhere]">{title}</p>
+          {report ? <p className="text-sm font-semibold [overflow-wrap:anywhere]">Report for {report.temporaryEmployeeName}</p> : null}
         </div>
         <button type="button" className="overview-outline-action" onClick={() => dialog.current?.close()}>Close</button>
       </div>
@@ -92,7 +97,7 @@ export function TaskAssistance({ taskId, title, companyId, onClose }: {
               if (selected === undefined) setSelected(active ?? null);
               setPage(next);
             }} /> : null}
-          {active ? <AssistanceThread key={active.id} {...active} />
+          {active ? <AssistanceThread key={active.id} {...active} showTaskDetails={false} />
             : recipient ? <AssistanceMessageForm recipient={recipient} onSubmit={(message) => create(message, recipient.id)} />
             : <p role="status" className="text-sm text-[var(--muted)]">Assistance is unavailable for this task.</p>}
         </div>

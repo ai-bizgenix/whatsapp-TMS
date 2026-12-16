@@ -22,11 +22,19 @@ function fixture(
   role: Actor['role'],
   rows: unknown[] = [],
   temporaryAvailable = false,
+  reschedulesAvailable = false,
 ) {
   const query = jest.fn<Promise<unknown[]>, [string, unknown[]]>(
     async (sql) => {
       if (sql.includes('FROM pg_catalog.pg_attribute'))
-        return [{ importanceAvailable: true, temporaryAvailable }];
+        return [
+          {
+            importanceAvailable: true,
+            temporaryAvailable,
+            reschedulesAvailable,
+            reportingAvailable: reschedulesAvailable,
+          },
+        ];
       return rows;
     },
   );
@@ -62,6 +70,29 @@ function fixture(
 
 describe('Employee task tabs', () => {
   afterEach(() => jest.restoreAllMocks());
+
+  it('applies separate owned and collector freeze predicates before pagination, preserving the detail roster', async () => {
+    const list = fixture('EMPLOYEE', [{ __total: 0, __page: 1 }], true, true);
+    await list.controller.list('auth', companyId, {
+      employeeTab: 'active',
+      page: '1',
+      perPage: '10',
+    });
+    const sql = list.taskRead()[0];
+    const beforeCount = sql.slice(0, sql.indexOf('counted AS'));
+    expect(beforeCount).toContain('AS "ownAssignmentId"');
+    expect(beforeCount).not.toContain("'assignmentId', x.id, 'dueDate'");
+    expect(beforeCount).toContain('hold_request.assignment_id = x.id');
+    expect(beforeCount).toContain('COALESCE(x.rescheduled_due_at, t.due_at)');
+    expect(beforeCount).toMatch(
+      /r\.collector_employee_id = \$2\s+AND NOT EXISTS/,
+    );
+    const detail = fixture('EMPLOYEE', [{ id: taskId }], true, true);
+    await detail.controller.get('auth', companyId, taskId);
+    expect(detail.taskRead()[0]).not.toMatch(
+      /r\.collector_employee_id = \$2\s+AND NOT EXISTS/,
+    );
+  });
 
   it.each([
     {

@@ -26,6 +26,25 @@ import {
 import { SupervisorAssignmentNotifications } from '../whatsapp/supervisor-assignment-notifications.service';
 import { completionPhoto } from './completion-photo';
 import { notifyTaskDeletion } from './task-deletion-notifications';
+import {
+  cancelAssignmentReschedules,
+  ensureRescheduleRoutingCanChange,
+  frozenTemporaryReporters,
+  routedRequests,
+  verifyFrozenTemporaryReporters,
+} from './task-reschedule-retirement';
+import { availableRescheduleReviewer } from './task-reschedule-routing';
+import {
+  effectiveAssignmentDue,
+  unfrozenAssignment,
+} from './task-reschedule-visibility';
+import {
+  changeCollector,
+  employeeReportingJoin,
+  managedReportingAssignment,
+  verifyCollector,
+} from './task-reporting';
+import { notifyReportingChange } from './task-reporting-notifications';
 import { temporaryEmployeeTaskPage } from './task-temporary-history';
 import {
   checkOpenEmployeeDay,
@@ -33,6 +52,7 @@ import {
   hasUnresolvedSupervisorRework,
   hasUnpublishedLateForward,
   lockEmployeeDay,
+  lockHierarchyCompany,
   parseDailyUpdateDate,
   submitEmployeeDay,
 } from './task-daily-update';
@@ -111,6 +131,8 @@ type Filters = {
   search?: string;
   openOnly?: string;
   employeeTab?: string;
+  workType?: string;
+  reportPersonId?: string;
   dueDate?: string;
   employeeIds?: string;
   status?: string;
@@ -296,6 +318,8 @@ export class TaskService {
       hierarchyAvailable?: boolean;
       temporaryAvailable?: boolean;
       deletionAvailable?: boolean;
+      reportingAvailable?: boolean;
+      reschedulesAvailable?: boolean;
     }[] = await manager.query(
       `SELECT EXISTS (
          SELECT 1 FROM pg_catalog.pg_attribute
@@ -304,23 +328,61 @@ export class TaskService {
        ) AS "importanceAvailable",
        to_regclass('public.task_hierarchy_items') IS NOT NULL AS "hierarchyAvailable",
        to_regclass('public.temporary_employees') IS NOT NULL AS "temporaryAvailable",
-       to_regclass('public.task_deletion_notifications') IS NOT NULL AS "deletionAvailable"`,
+       to_regclass('public.task_deletion_notifications') IS NOT NULL AS "deletionAvailable",
+       to_regclass('public.temporary_reporting_responsibilities') IS NOT NULL AS "reportingAvailable",
+       to_regclass('public.task_reschedule_requests') IS NOT NULL AS "reschedulesAvailable"`,
     );
     return {
       importanceAvailable: column?.importanceAvailable === true,
       hierarchyAvailable: column?.hierarchyAvailable === true,
       temporaryAvailable: column?.temporaryAvailable === true,
       deletionAvailable: column?.deletionAvailable === true,
+      reportingAvailable: column?.reportingAvailable === true,
+      reschedulesAvailable: column?.reschedulesAvailable === true,
     };
   }
 
-  readTemporaryEmployeeTasks(
+  async readTemporaryEmployeeTasks(
     manager: EntityManager,
     scope: WorkScope,
     employeeId: string,
     query: { page?: string; perPage?: string },
   ) {
-    return temporaryEmployeeTaskPage(manager, scope, employeeId, query);
+    const schema = await this.taskSchema(manager);
+    return temporaryEmployeeTaskPage(
+      manager,
+      scope,
+      employeeId,
+      query,
+      schema.reschedulesAvailable,
+    );
+  }
+
+  async reportPeople(authorization: string, companyId: string) {
+    const actor = await this.core.actor(authorization);
+    if (actor.role !== 'EMPLOYEE') throw new ForbiddenException();
+    return this.core.scoped(actor, companyId, false, async (manager, scope) => {
+      const schema = await this.taskSchema(manager);
+      if (!schema.reportingAvailable) return [];
+      const { sql, parameters } = this.readQuery(
+        scope,
+        {},
+        schema,
+        undefined,
+        false,
+        false,
+        actor,
+      );
+      return manager.query(
+        `SELECT DISTINCT report."temporaryEmployeeId" AS id, report."temporaryEmployeeName" AS name
+         FROM (${sql}) task
+         CROSS JOIN LATERAL jsonb_to_recordset(task."reportingAssignments") AS report(
+           "temporaryEmployeeId" uuid, "temporaryEmployeeName" text, "hierarchyCompleted" boolean)
+         WHERE NOT report."hierarchyCompleted"
+         ORDER BY name, id`,
+        parameters,
+      ) as Promise<{ id: string; name: string }[]>;
+    });
   }
 
   async list(
@@ -331,7 +393,10 @@ export class TaskService {
   ) {
     const actor = await this.core.actor(authorization);
     if (
-      (filters.employeeTab !== undefined && actor.role !== 'EMPLOYEE') ||
+      ((filters.employeeTab !== undefined ||
+        filters.workType !== undefined ||
+        filters.reportPersonId !== undefined) &&
+        actor.role !== 'EMPLOYEE') ||
       (filters.temporaryEmployeeId !== undefined && actor.role === 'EMPLOYEE')
     )
       throw new ForbiddenException();
@@ -412,14 +477,16 @@ export class TaskService {
     scope: WorkScope,
     work?: 'mine' | 'team',
   ) {
-    return this.readQuery(
+    const schema = await this.taskSchema(manager);
+    const query = this.readQuery(
       scope,
       work ? { work } : {},
-      await this.taskSchema(manager),
+      schema,
       undefined,
       work === 'mine',
       false,
     );
+    return { ...query, reschedulesAvailable: schema.reschedulesAvailable };
   }
 
   private readQuery(
@@ -430,6 +497,8 @@ export class TaskService {
       hierarchyAvailable,
       temporaryAvailable,
       deletionAvailable,
+      reportingAvailable,
+      reschedulesAvailable,
     }: Awaited<ReturnType<TaskService['taskSchema']>>,
     taskId?: string,
     ownAssignmentOnly = false,
@@ -441,6 +510,14 @@ export class TaskService {
     const shopId = filters.shopId === undefined ? null : id(filters.shopId);
     const employeeList = taskQueryString(filters.employeeIds, 'employeeIds');
     const employeeIds = employeeList ? employeeList.split(',').map(id) : null;
+    const workType = taskQueryString(filters.workType, 'workType') ?? 'all';
+    if (!['all', 'tasks', 'reports'].includes(workType))
+      throw new BadRequestException('Choose All, Tasks, or Reports.');
+    const reportPersonId =
+      filters.reportPersonId === undefined ? null : id(filters.reportPersonId);
+    if (workType === 'tasks' && reportPersonId)
+      throw new BadRequestException('Choose Reports to filter by a person.');
+    const reportsOnly = workType === 'reports' || reportPersonId !== null;
     const search =
       taskQueryString(filters.search, 'search')?.slice(0, 255) ?? '';
     const openOnly = taskQueryString(filters.openOnly, 'openOnly') === 'true';
@@ -452,7 +529,9 @@ export class TaskService {
     const supervisor = scope.supervisorDepartmentIds !== undefined;
     const scopedEmployee = !supervisor && scope.employeeId !== null;
     const showTemporary =
-      temporaryAvailable && includeForwarding && !scopedEmployee;
+      temporaryAvailable &&
+      (includeForwarding || reschedulesAvailable) &&
+      !scopedEmployee;
     const temporaryHandoff = (condition: string) => `EXISTS (
        SELECT 1 ${temporaryForwardingHistoryFrom('t.company_id', 't.id')}
        AND recipient.unassigned_at IS NULL ${condition}
@@ -466,6 +545,9 @@ export class TaskService {
       throw new BadRequestException('Choose a valid Employee task tab.');
     const includeDailyTab =
       scopedEmployee && (employeeTab !== undefined || taskId !== undefined);
+    const employeeReportAccess =
+      reportingAvailable && actor?.role === 'EMPLOYEE' && !ownAssignmentOnly;
+    const reporting = employeeReportAccess && workType !== 'tasks';
     // Daily tab placement follows the assignment, even if another assignee keeps the task open.
     const kolkataDate =
       "(statement_timestamp() AT TIME ZONE 'Asia/Kolkata')::date";
@@ -512,12 +594,15 @@ export class TaskService {
             AND evidence.kind = 'COMPLETED' AND evidence.recorded_at = reviewed.completed_at
         )`
         : 'true';
-    const dailyTabFilter =
+    const ownTabMatch =
       employeeTab === 'active'
-        ? "AND (a.status <> 'COMPLETED' OR daily_tab.awaiting_submission)"
+        ? "(a.status <> 'COMPLETED' OR daily_tab.awaiting_submission)"
         : employeeTab === 'done'
-          ? `AND a.status = 'COMPLETED' AND NOT daily_tab.awaiting_submission AND ${approvedCompletion}`
+          ? `(a.status = 'COMPLETED' AND NOT daily_tab.awaiting_submission AND ${approvedCompletion})`
           : '';
+    const dailyTabFilter = ownTabMatch
+      ? `AND (${ownTabMatch}${reporting ? ' OR reporting.items IS NOT NULL' : ''})`
+      : '';
     const department =
       filters.department === undefined
         ? null
@@ -549,7 +634,9 @@ export class TaskService {
     const filterOffset = supervisor ? 12 : 10;
     const supervisorDelete =
       deletionAvailable && actor?.role === 'SUPERVISOR' && supervisor;
-    const deleteActor = `$${filterOffset + 4 + Number(!!departmentId) + Number(!!shopId)}::uuid`;
+    const extraFilterIndex =
+      filterOffset + 4 + Number(!!departmentId) + Number(!!shopId);
+    const deleteActor = `$${extraFilterIndex}::uuid`;
     // Both a direct assignment and a forward record an issuer, so check how the recipient was added.
     const canDelete = supervisorDelete
       ? `(visibility.within_scope AND (t.created_by_user_id = ${deleteActor}
@@ -607,13 +694,53 @@ export class TaskService {
       ownAssignmentOnly && work === 'mine'
         ? ' OR visibility.forwarded_by_me'
         : '';
-    const status = `CASE WHEN ($2::uuid IS NULL${supervisor ? ' AND NOT visibility.own_assignment' : ''})${forwardedOwnView} THEN t.status ELSE a.status END`;
+    const reportStatusApplies = reporting
+      ? `reporting.items IS NOT NULL AND (a.status IS NULL${ownTabMatch ? ` OR NOT (${ownTabMatch})` : includeDailyTab ? ` OR NOT (${approvedCompletion})` : ''})`
+      : '';
+    const viewerStatus = reporting
+      ? `CASE WHEN ${reportStatusApplies} THEN reporting.status ELSE a.status END`
+      : 'a.status';
+    const status = `CASE WHEN ($2::uuid IS NULL${supervisor ? ' AND NOT visibility.own_assignment' : ''})${forwardedOwnView} THEN t.status ELSE ${viewerStatus} END`;
+    // The roster remains available on detail even when its operational work is frozen.
+    // Limit dates to the *same* visible assignment as any active assignee/date filters.
+    const scopedDeadlines = reschedulesAvailable
+      ? `LEFT JOIN LATERAL (
+      SELECT min(due) FILTER (WHERE status = 'IN_PROGRESS' AND available) AS next_due,
+        min(due) FILTER (WHERE available) AS any_due,
+        bool_or(rescheduled OR NOT available) AS changed,
+        bool_or(available AND status = 'IN_PROGRESS') AS actionable,
+        bool_or(NOT available) AS has_frozen, bool_or(available) AS has_available,
+        bool_or(available AND ($6::date IS NULL OR (due AT TIME ZONE 'Asia/Kolkata')::date = $6)
+          AND ($${filterOffset + 3}::text IS NULL OR starts_with(to_char(COALESCE(due, t.created_at)
+            AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), $${filterOffset + 3}))) AS date_matches
+      FROM (SELECT ${effectiveAssignmentDue('d', 't')} AS due, d.status,
+          d.rescheduled_due_at IS NOT NULL AS rescheduled, ${unfrozenAssignment('d')} AS available
+        FROM public.task_assignments d
+        WHERE d.company_id = t.company_id AND d.task_id = t.id AND d.unassigned_at IS NULL
+          AND (d.employee_id = ANY(a.ids)
+            ${showTemporary ? 'OR d.temporary_employee_id = ANY(external.ids)' : ''}
+            ${reporting ? `OR reporting.items @> jsonb_build_array(jsonb_build_object('assignmentId', d.id))` : ''})
+          AND ($7::uuid[] IS NULL OR d.employee_id = ANY($7))
+          AND ($${filterOffset}::uuid IS NULL OR d.employee_id = $${filterOffset})
+          ${temporaryEmployeeId && showTemporary ? `AND d.temporary_employee_id = $${filterOffset + 4 + Number(!!departmentId) + Number(!!shopId) + Number(supervisorDelete)}::uuid` : ''}
+        ) visible
+      ) deadlines ON true`
+      : '';
+    const listDue = `CASE WHEN deadlines.changed IS DISTINCT FROM true THEN t.due_at
+      ${scopedEmployee ? `WHEN a.own_id IS NOT NULL${ownTabMatch ? ` AND (${ownTabMatch})` : ''} THEN a.own_due` : ''}
+      WHEN (${status}) = 'COMPLETED' THEN deadlines.any_due ELSE deadlines.next_due END`;
+    const projectedDue =
+      !reschedulesAvailable || (taskId && !scopedEmployee)
+        ? 't.due_at'
+        : scopedEmployee && taskId
+          ? 'COALESCE(a.own_due, deadlines.next_due, deadlines.any_due)'
+          : listDue;
     const sql = `SELECT t.id, t.reference_id AS "referenceId", t.title, t.description, 'SIMPLE' AS type,
               (${status})::text AS status,
               ${
                 includeDailyTab
-                  ? `daily_tab.awaiting_submission AS "awaitingDailySubmission",
-                NOT (${approvedCompletion}) AS "hierarchyCompleted",`
+                  ? `${reporting ? `CASE WHEN ${reportStatusApplies} THEN reporting.awaiting ELSE daily_tab.awaiting_submission END` : 'daily_tab.awaiting_submission'} AS "awaitingDailySubmission",
+                ${reporting ? `((a.status IS NULL OR NOT (${approvedCompletion})) AND COALESCE(reporting.finalized,true))` : `NOT (${approvedCompletion})`} AS "hierarchyCompleted",`
                   : ''
               }
               ${importanceAvailable ? 't.is_important' : 'false'} AS "isImportant",
@@ -624,10 +751,19 @@ export class TaskService {
               t.created_by_user_id AS "creatorId", creator.display_name AS "creatorName",
               t.original_assigner_user_id AS "originalAssignerId", original_assigner.display_name AS "originalAssignerName",
               latest.actor_user_id AS "currentAssignerId", latest.actor_name AS "currentAssignerName",
-              t.due_at AS "dueDate", t.created_at AS "createdAt",
+              ${projectedDue} AS "dueDate", t.created_at AS "createdAt",
+              ${reschedulesAvailable ? 't.due_at AS "sharedDueDate",' : ''}
+              ${
+                reschedulesAvailable && scopedEmployee
+                  ? `a.own_id AS "ownAssignmentId",
+                COALESCE(a.can_request,false) AS "canRequestReschedule", COALESCE(a.own_frozen,false) AS "ownAssignmentFrozen",`
+                  : ''
+              }
               t.target_quantity::float8 AS "targetQuantity", t.quantity_unit AS "quantityUnit",
               COALESCE(a.ids, ARRAY[]::uuid[]) AS "assignedEmployeeIds",
               COALESCE(a.people, '[]'::jsonb) AS "assignedEmployees",
+              ${employeeReportAccess ? `a.status::text AS "ownAssignmentStatus", ${reporting ? "COALESCE(reporting.items, '[]'::jsonb)" : "'[]'::jsonb"} AS "reportingAssignments",` : ''}
+              ${employeeReportAccess && ownTabMatch ? `COALESCE(${ownTabMatch},false) AS "ownAssignmentInTab",` : ''}
               ${
                 showTemporary
                   ? `COALESCE(external.ids, ARRAY[]::uuid[]) AS "temporaryEmployeeIds",
@@ -693,15 +829,27 @@ export class TaskService {
        ${access}
        CROSS JOIN LATERAL (
          SELECT (array_agg(x.status ${ownFirst}))[1] AS status, array_agg(x.employee_id ORDER BY e.name, e.id) AS ids,
+           ${
+             reschedulesAvailable && scopedEmployee
+               ? `(array_agg(x.id))[1] AS own_id,
+             bool_or(NOT (${unfrozenAssignment('x')})) AS own_frozen,
+             min(${effectiveAssignmentDue('x', 't')}) AS own_due,
+             bool_or(e.is_active AND x.status = 'IN_PROGRESS' AND ${unfrozenAssignment('x')}
+               AND ${availableRescheduleReviewer('x', 't')}) AS can_request,`
+               : ''
+           }
            ${includeDailyTab ? 'max(x.completed_at) AS completed_at,' : ''}
-           jsonb_agg(jsonb_build_object('id', e.id, 'name', e.name, 'roles', ARRAY[COALESCE(m.role::text, 'EMPLOYEE')], 'active', e.is_active) ORDER BY e.name, e.id) AS people,
+           jsonb_agg(jsonb_build_object('id', e.id, 'name', e.name, 'roles', ARRAY[COALESCE(m.role::text, 'EMPLOYEE')], 'active', e.is_active
+             ${reschedulesAvailable && !scopedEmployee ? `, 'assignmentId', x.id, 'dueDate', ${effectiveAssignmentDue('x', 't')}, 'frozen', NOT (${unfrozenAssignment('x')})` : ''}) ORDER BY e.name, e.id) AS people,
            (array_agg((SELECT p.quantity_done FROM public.task_progress_updates p
                        WHERE p.company_id = x.company_id AND p.assignment_id = x.id AND p.quantity_done IS NOT NULL
                        ORDER BY p.recorded_at DESC, p.id DESC LIMIT 1) ${ownFirst}))[1] AS quantity
          FROM public.task_assignments x JOIN public.employees e ON e.company_id = x.company_id AND e.id = x.employee_id
          LEFT JOIN public.company_memberships m ON m.company_id = e.company_id AND m.employee_id = e.id
          WHERE x.company_id = t.company_id AND x.task_id = t.id AND x.unassigned_at IS NULL
+           ${reportsOnly ? 'AND FALSE' : ''}
             AND ($2::uuid IS NULL OR x.employee_id = $2${forwardedOwnView})
+           ${reschedulesAvailable && scopedEmployee && !taskId ? `AND ${unfrozenAssignment('x')}` : ''}
            ${supervisor ? 'AND (visibility.within_scope OR x.employee_id = $11)' : ''}
        ) a
        ${
@@ -710,9 +858,22 @@ export class TaskService {
          SELECT array_agg(te.id ORDER BY lower(te.name), te.id) AS ids,
            jsonb_agg(jsonb_build_object('id', te.id, 'name', te.name, 'active', te.is_active,
              'assignmentId', x.id, 'assignmentType', x.assignment_type, 'status', x.status,
+             ${
+               reschedulesAvailable
+                 ? `'dueDate', ${effectiveAssignmentDue('x', 't')}, 'frozen', NOT (${unfrozenAssignment('x')}),
+             'canRequestReschedule', ${supervisor && reportingAvailable ? `(te.is_active AND x.status = 'IN_PROGRESS' AND collect.collector_employee_id IS NULL AND ${unfrozenAssignment('x')} AND ${availableRescheduleReviewer('x', 't')})` : 'false'},`
+                 : ''
+             }
              'assignedByUserId', x.assigned_by_user_id, 'assignedByName', issuer_user.display_name,
              'assignedSupervisorUserId', responsible.user_id, 'assignedSupervisorName', responsible_user.display_name,
-             'canRecordProgress', ${supervisor ? "x.status = 'IN_PROGRESS'" : 'false'}
+             'canRecordProgress', ${reschedulesAvailable ? `${unfrozenAssignment('x')} AND` : ''} ${supervisor ? (reportingAvailable ? `(collect.collector_employee_id IS NULL AND (x.status = 'IN_PROGRESS' OR (COALESCE(collect.revision,1) > 1 AND NOT EXISTS (SELECT 1 FROM public.task_progress_updates p WHERE p.company_id = x.company_id AND p.assignment_id = x.id AND p.recorded_at >= collect.changed_at))))` : "x.status = 'IN_PROGRESS'") : 'false'}
+             ${
+               reportingAvailable
+                 ? `, 'reporting', CASE WHEN collect.assignment_id IS NOT NULL THEN jsonb_build_object(
+               'collectorEmployeeId', collect.collector_employee_id, 'collectorName', collector.name, 'revision', collect.revision,
+               'submitted', EXISTS (SELECT 1 FROM public.temporary_reporting_submissions s WHERE s.company_id = collect.company_id AND s.assignment_id = collect.assignment_id)) END`
+                 : ''
+             }
              ${
                supervisor
                  ? `, 'latestProgress', (
@@ -729,6 +890,12 @@ export class TaskService {
              }) ORDER BY lower(te.name), te.id) AS people
          FROM public.task_assignments x
          JOIN public.temporary_employees te ON te.company_id = x.company_id AND te.id = x.temporary_employee_id
+         ${
+           reportingAvailable
+             ? `LEFT JOIN public.temporary_reporting_responsibilities collect ON collect.company_id = x.company_id AND collect.assignment_id = x.id
+           LEFT JOIN public.employees collector ON collector.company_id = collect.company_id AND collector.id = collect.collector_employee_id`
+             : ''
+         }
          LEFT JOIN public.users issuer_user ON issuer_user.id = x.assigned_by_user_id
          LEFT JOIN public.company_memberships responsible ON responsible.company_id = x.company_id
            AND responsible.user_id = ${temporaryAssignmentSupervisor('x', 't', { includeTemporaryHandoff: true })}
@@ -739,7 +906,9 @@ export class TaskService {
            : ''
        }
        ${dailyTab}
-       WHERE t.company_id = $1 AND ($2::uuid IS NULL OR a.status IS NOT NULL${temporaryHandoffAccess})
+       ${reporting ? employeeReportingJoin(employeeTab, reschedulesAvailable, !!taskId, reportPersonId ? extraFilterIndex : undefined) : ''}
+       ${scopedDeadlines}
+       WHERE t.company_id = $1 AND ($2::uuid IS NULL OR a.status IS NOT NULL${temporaryHandoffAccess}${reporting ? ' OR reporting.items IS NOT NULL' : ''})
          ${deletionAvailable ? 'AND t.deleted_at IS NULL' : ''}
          ${supervisor ? `AND (a.status IS NOT NULL${showTemporary ? ' OR external.ids IS NOT NULL' : ''}${temporaryHandoffAccess})` : ''}
          ${
@@ -750,7 +919,23 @@ export class TaskService {
          AND ($3::uuid IS NULL OR t.id = $3)
          AND ($4 = '' OR strpos(lower(t.title || ' ' || t.description || ' ' || t.reference_id), lower($4)) > 0)
          AND (NOT $5::boolean OR (${status}) <> 'COMPLETED')
-         AND ($6::date IS NULL OR (t.due_at AT TIME ZONE 'Asia/Kolkata')::date = $6)
+         ${
+           reschedulesAvailable
+             ? `AND (($6::date IS NULL AND $${filterOffset + 3}::text IS NULL) OR deadlines.date_matches OR (
+                deadlines.has_available IS NULL AND NOT EXISTS (
+                  SELECT 1 FROM public.task_assignments unassigned WHERE unassigned.company_id = t.company_id
+                    AND unassigned.task_id = t.id AND unassigned.unassigned_at IS NULL)
+                AND ($6::date IS NULL OR (t.due_at AT TIME ZONE 'Asia/Kolkata')::date = $6)
+                AND ($${filterOffset + 3}::text IS NULL OR starts_with(to_char(COALESCE(t.due_at,t.created_at)
+                  AT TIME ZONE 'Asia/Kolkata','YYYY-MM-DD'),$${filterOffset + 3}))))
+              ${
+                !taskId && !scopedEmployee
+                  ? `AND (deadlines.has_frozen IS DISTINCT FROM true OR deadlines.actionable
+                OR ((${status}) = 'COMPLETED' AND deadlines.has_available))`
+                  : ''
+              }`
+             : "AND ($6::date IS NULL OR (t.due_at AT TIME ZONE 'Asia/Kolkata')::date = $6)"
+         }
          AND ($7::uuid[] IS NULL OR a.ids && $7)
          AND ($8::text IS NULL OR (${status})::text = $8)
          ${dailyTabFilter}
@@ -775,8 +960,12 @@ export class TaskService {
                  )))
              ))
          ))
-         AND ($${filterOffset + 3}::text IS NULL OR
-           starts_with(to_char(COALESCE(t.due_at, t.created_at) AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), $${filterOffset + 3}))
+         ${
+           reschedulesAvailable
+             ? ''
+             : `AND ($${filterOffset + 3}::text IS NULL OR
+           starts_with(to_char(COALESCE(t.due_at, t.created_at) AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD'), $${filterOffset + 3}))`
+         }
          ${
            departmentId
              ? `AND (t.department_id = $${filterOffset + 4} OR (t.department_id IS NULL AND EXISTS (
@@ -806,6 +995,7 @@ export class TaskService {
       ...(shopId ? [shopId] : []),
       ...(supervisorDelete ? [actor.id] : []),
     ];
+    if (reporting && reportPersonId) parameters.push(reportPersonId);
     if (temporaryEmployeeId !== null) {
       if (!showTemporary)
         return { sql: `${sql} AND FALSE`, parameters, dueDate };
@@ -1570,6 +1760,7 @@ export class TaskService {
     companyId: string,
     taskId: string,
     lock: 'UPDATE' | 'SHARE' = 'UPDATE',
+    missingError?: Error,
   ) {
     const [task]: {
       id: string;
@@ -1580,7 +1771,7 @@ export class TaskService {
        AND to_jsonb(tasks)->>'deleted_at' IS NULL FOR ${lock}`,
       [companyId, id(taskId)],
     );
-    if (!task) throw new NotFoundException('Task not found.');
+    if (!task) throw missingError ?? new NotFoundException('Task not found.');
     return task;
   }
 
@@ -1769,21 +1960,153 @@ export class TaskService {
     return { ...candidates, departmentId: source.departmentId };
   }
 
+  async reportCollectors(
+    authorization: string,
+    companyId: string,
+    taskId: string,
+    query: { assignmentId?: unknown; q?: unknown; page?: unknown },
+  ) {
+    const actor = await this.core.actor(authorization);
+    if (actor.role !== 'SUPERVISOR') throw new ForbiddenException();
+    const assignment =
+      query.assignmentId === undefined ? null : id(query.assignmentId);
+    const search = taskText(query.q ?? '', 80, false);
+    const page = readPagination({
+      page: taskQueryString(query.page, 'page'),
+      perPage: String(maxForwardCandidates),
+    });
+    const offset = ((page?.page ?? 1) - 1) * maxForwardCandidates;
+    if (!Number.isSafeInteger(offset))
+      throw new BadRequestException('Invalid pagination.');
+    return this.core.scoped(actor, companyId, false, async (manager, scope) => {
+      if (!(await this.taskSchema(manager)).reportingAvailable)
+        throw new ServiceUnavailableException(
+          'Report collectors are unavailable until the database is updated.',
+        );
+      let departmentId: string;
+      if (assignment) {
+        const task = await this.lockTask(
+          manager,
+          scope.companyId,
+          taskId,
+          'SHARE',
+        );
+        if (!scope.supervisorDepartmentIds?.includes(task.department_id))
+          throw new NotFoundException('Reporting assignment not found.');
+        await managedReportingAssignment(
+          manager,
+          scope.companyId,
+          task.id,
+          assignment,
+          actor.id,
+        );
+        departmentId = task.department_id;
+      } else {
+        departmentId = (
+          await this.forwardingSource(manager, actor, scope, taskId, 'SHARE')
+        ).departmentId;
+      }
+      const rows: { employeeId: string; name: string }[] = await manager.query(
+        `SELECT e.id AS "employeeId", e.name ${forwardRecipients}
+         AND ($3 = '' OR strpos(lower(e.name),lower($3)) > 0)
+         ORDER BY lower(e.name),e.id LIMIT $4 OFFSET $5`,
+        [
+          scope.companyId,
+          departmentId,
+          search,
+          maxForwardCandidates + 1,
+          offset,
+        ],
+      );
+      return {
+        items: rows.slice(0, maxForwardCandidates),
+        hasMore: rows.length > maxForwardCandidates,
+      };
+    });
+  }
+
+  async changeReportCollector(
+    authorization: string,
+    companyId: string,
+    taskId: string,
+    assignmentId: string,
+    body: { collectorEmployeeId: unknown; revision: number },
+  ) {
+    const actor = await this.core.actor(authorization);
+    if (actor.role !== 'SUPERVISOR') throw new ForbiddenException();
+    requireTaskBody(body);
+    if (
+      Object.keys(body).some(
+        (key) => key !== 'revision' && key !== 'collectorEmployeeId',
+      ) ||
+      body.collectorEmployeeId === undefined ||
+      !Number.isSafeInteger(body.revision) ||
+      body.revision < 1
+    )
+      throw new BadRequestException(
+        'Specify a collector and the current revision.',
+      );
+    const collector =
+      body.collectorEmployeeId === null ? null : id(body.collectorEmployeeId);
+    const assignment = id(assignmentId);
+    return this.core.scoped(actor, companyId, false, async (manager, scope) => {
+      const schema = await this.taskSchema(manager);
+      if (!schema.reportingAvailable)
+        throw new ServiceUnavailableException(
+          'Report collectors are unavailable until the database is updated.',
+        );
+      await lockHierarchyCompany(manager, scope.companyId);
+      const task = await this.lockTask(manager, scope.companyId, taskId);
+      if (
+        !task.department_id ||
+        !scope.supervisorDepartmentIds?.includes(task.department_id)
+      )
+        throw new NotFoundException('Reporting assignment not found.');
+      return changeCollector(
+        manager,
+        scope.companyId,
+        task.id,
+        task.department_id,
+        assignment,
+        actor.id,
+        collector,
+        body.revision,
+        schema.reschedulesAvailable,
+      );
+    });
+  }
+
   async forward(
     authorization: string,
     companyId: string,
     taskId: string,
-    body: { employeeId?: unknown; temporaryEmployeeId?: unknown },
+    body: {
+      employeeId?: unknown;
+      temporaryEmployeeId?: unknown;
+      collectorEmployeeId?: unknown;
+    },
   ) {
     const actor = await this.core.actor(authorization);
     if (actor.role !== 'SUPERVISOR') throw new ForbiddenException();
     requireTaskBody(body);
     const keys = Object.keys(body);
-    if (keys.length !== 1)
+    const temporary = Object.prototype.hasOwnProperty.call(
+      body,
+      'temporaryEmployeeId',
+    );
+    if (
+      !keys.length ||
+      keys.some((key) =>
+        temporary
+          ? key !== 'temporaryEmployeeId' && key !== 'collectorEmployeeId'
+          : key !== 'employeeId',
+      )
+    )
       throw new BadRequestException(
         'Specify one employee to forward the task to.',
       );
-    const temporary = keys[0] === 'temporaryEmployeeId';
+    const collector =
+      body.collectorEmployeeId == null ? null : id(body.collectorEmployeeId);
     const employeeId = id(
       temporary ? body.temporaryEmployeeId : body.employeeId,
     );
@@ -1796,6 +2119,8 @@ export class TaskService {
             scope,
             taskId,
             employeeId,
+            collector,
+            body.collectorEmployeeId !== undefined,
           )
         : await this.forwardInCompany(
             manager,
@@ -1814,11 +2139,20 @@ export class TaskService {
     scope: WorkScope,
     taskId: string,
     temporaryEmployeeId: string,
+    collector: string | null,
+    explicitCollector: boolean,
   ) {
-    if (!(await this.taskSchema(manager)).temporaryAvailable)
+    const schema = await this.taskSchema(manager);
+    if (!schema.temporaryAvailable)
       throw new ServiceUnavailableException(
         'Temporary assignments are unavailable until the database is updated.',
       );
+    if (collector && !schema.reportingAvailable)
+      throw new ServiceUnavailableException(
+        'Report collectors are unavailable until the database is updated.',
+      );
+    if (schema.reportingAvailable)
+      await lockHierarchyCompany(manager, scope.companyId);
     const source = await this.forwardingSource(
       manager,
       actor,
@@ -1830,6 +2164,25 @@ export class TaskService {
       temporaryEmployeeId,
     );
     if (source.retired) {
+      if (schema.reportingAvailable && explicitCollector) {
+        const [prior] = await manager.query(
+          `SELECT 1 FROM public.temporary_reporting_responsibilities r
+           JOIN public.task_assignments a ON a.company_id = r.company_id AND a.id = r.assignment_id
+           WHERE r.company_id = $1 AND r.task_id = $2 AND a.temporary_employee_id = $3 AND a.unassigned_at IS NULL
+             AND r.supervisor_user_id = $4 AND r.collector_employee_id IS NOT DISTINCT FROM $5::uuid`,
+          [
+            scope.companyId,
+            source.taskId,
+            temporaryEmployeeId,
+            actor.id,
+            collector,
+          ],
+        );
+        if (!prior)
+          throw new ConflictException(
+            'This task was already forwarded. Refresh the task.',
+          );
+      }
       const [task] = await this.read(
         manager,
         scope,
@@ -1854,6 +2207,10 @@ export class TaskService {
       temporary_employee_id ? [temporary_employee_id] : [],
     );
     if (temporaryIds.includes(temporaryEmployeeId)) {
+      if (collector)
+        throw new ConflictException(
+          'This temporary employee already has this task.',
+        );
       const [task] = await this.read(
         manager,
         scope,
@@ -1864,6 +2221,11 @@ export class TaskService {
       );
       return { task, added: false };
     }
+    await verifyCollector(manager, company, source.departmentId, collector);
+    const reporters =
+      schema.reschedulesAvailable && temporaryIds.length
+        ? await frozenTemporaryReporters(manager, company, source.taskId)
+        : undefined;
     const [assignment] = await this.insertTemporaryAssignments(
       manager,
       company,
@@ -1871,6 +2233,32 @@ export class TaskService {
       actor.id,
       [temporaryEmployeeId],
     );
+    if (schema.reportingAvailable) {
+      await manager.query(
+        `INSERT INTO public.temporary_reporting_responsibilities
+          (company_id, task_id, assignment_id, supervisor_user_id, admin_user_id, collector_employee_id)
+         SELECT company_id, task_id, $3, $4, assigned_by_user_id, $5 FROM public.task_assignments
+         WHERE company_id = $1 AND task_id = $2 AND id = $6`,
+        [
+          company,
+          source.taskId,
+          assignment.id,
+          actor.id,
+          collector,
+          source.sourceAssignmentId,
+        ],
+      );
+      if (collector)
+        await notifyReportingChange(
+          manager,
+          company,
+          source.taskId,
+          assignment.id,
+          1,
+          null,
+          collector,
+        );
+    }
     await manager.query(
       `UPDATE public.task_assignments
          SET unassigned_at = GREATEST(clock_timestamp(), assigned_at, started_at, completed_at),
@@ -1878,6 +2266,10 @@ export class TaskService {
          WHERE company_id = $1 AND task_id = $2 AND id = $3 AND unassigned_at IS NULL`,
       [company, source.taskId, source.sourceAssignmentId],
     );
+    if (schema.reschedulesAvailable)
+      await cancelAssignmentReschedules(manager, company, source.taskId, [
+        source.sourceAssignmentId,
+      ]);
     const internal = roster.filter(({ employee_id }) => employee_id !== null);
     await recordAssignmentChange(
       manager,
@@ -1895,6 +2287,12 @@ export class TaskService {
         sourceAssignmentId: source.sourceAssignmentId,
       },
       { previous: temporaryIds, next: [...temporaryIds, temporaryEmployeeId] },
+    );
+    await verifyFrozenTemporaryReporters(
+      manager,
+      company,
+      source.taskId,
+      reporters,
     );
     await this.rollup(manager, company, source.taskId);
     const [task] = await this.read(
@@ -1940,11 +2338,12 @@ export class TaskService {
         'Choose an active employee in the task department.',
       );
 
+    const schema = await this.taskSchema(manager);
     const roster = await this.activeAssignmentRoster(
       manager,
       scope.companyId,
       source.taskId,
-      (await this.taskSchema(manager)).temporaryAvailable,
+      schema.temporaryAvailable,
     );
     const internal = roster.filter((row) => row.employee_id !== null);
     const previous = internal.map(({ employee_id }) => employee_id);
@@ -1957,6 +2356,14 @@ export class TaskService {
     }
     // Order the recipient's assignment timestamp against the recipient's daily receipt.
     await lockEmployeeDay(manager, { companyId: scope.companyId, employeeId });
+    const reporters =
+      schema.reschedulesAvailable && temporaryIds.length
+        ? await frozenTemporaryReporters(
+            manager,
+            scope.companyId,
+            source.taskId,
+          )
+        : undefined;
     const [assignment] = await this.insertStartedAssignments(
       manager,
       scope.companyId,
@@ -1972,6 +2379,13 @@ export class TaskService {
          WHERE company_id = $1 AND task_id = $2 AND id = $3 AND unassigned_at IS NULL`,
         [scope.companyId, source.taskId, source.sourceAssignmentId],
       );
+      if (schema.reschedulesAvailable)
+        await cancelAssignmentReschedules(
+          manager,
+          scope.companyId,
+          source.taskId,
+          [source.sourceAssignmentId],
+        );
       await recordAssignmentChange(
         manager,
         scope.companyId,
@@ -1994,6 +2408,12 @@ export class TaskService {
           sourceAssignmentId: source.sourceAssignmentId,
         },
         { previous: temporaryIds, next: temporaryIds },
+      );
+      await verifyFrozenTemporaryReporters(
+        manager,
+        scope.companyId,
+        source.taskId,
+        reporters,
       );
       await this.rollup(manager, scope.companyId, source.taskId);
     }
@@ -2292,6 +2712,38 @@ export class TaskService {
       const updateQuantity =
         body.targetQuantity !== undefined || body.quantityUnit !== undefined;
       const updateDueDate = body.dueDate !== undefined;
+      // Only legacy jobs without a fixed department derive their whole-task
+      // review scope from siblings. Removing a sibling cannot narrow that scope.
+      const priorRoutes =
+        schema.reschedulesAvailable &&
+        !task.department_id &&
+        !placement?.departmentId &&
+        roster.addedEmployeeIds.length
+          ? await routedRequests(
+              manager,
+              scope.companyId,
+              taskId,
+              roster.unassignedIds,
+            )
+          : [];
+      const reporters =
+        schema.reschedulesAvailable &&
+        keepTemporary &&
+        (roster.addedEmployeeIds.length || roster.unassignedIds.length)
+          ? await frozenTemporaryReporters(manager, scope.companyId, taskId)
+          : undefined;
+      if (
+        schema.reschedulesAvailable &&
+        task.department_id !== (placement?.departmentId ?? null)
+      )
+        await ensureRescheduleRoutingCanChange(
+          manager,
+          scope.companyId,
+          taskId,
+          current
+            .filter(({ id }) => !roster.unassignedIds.includes(id))
+            .map(({ id }) => id),
+        );
       const dueAt = deadline(body.dueDate);
       await manager
         .query(
@@ -2322,6 +2774,13 @@ export class TaskService {
         WHERE company_id = $1 AND task_id = $2 AND unassigned_at IS NULL AND id = ANY($3::uuid[])`,
         [scope.companyId, taskId, roster.unassignedIds],
       );
+      if (schema.reschedulesAvailable)
+        await cancelAssignmentReschedules(
+          manager,
+          scope.companyId,
+          taskId,
+          roster.unassignedIds,
+        );
       const assignments = await this.insertStartedAssignments(
         manager,
         scope.companyId,
@@ -2347,6 +2806,24 @@ export class TaskService {
         undefined,
         { previous: previousTemporaryIds, next: temporaryIds },
       );
+      await verifyFrozenTemporaryReporters(
+        manager,
+        scope.companyId,
+        taskId,
+        reporters,
+      );
+      if (priorRoutes.length) {
+        const currentRoutes = await routedRequests(
+          manager,
+          scope.companyId,
+          taskId,
+          [],
+        );
+        if (priorRoutes.some((id) => !currentRoutes.includes(id)))
+          throw new ConflictException(
+            'The roster change would remove the Supervisor review route for a frozen assignment.',
+          );
+      }
       await this.rollup(manager, scope.companyId, taskId);
       await enqueue(assignments);
       const [updated] = await this.read(manager, scope, {}, taskId);
@@ -2366,7 +2843,8 @@ export class TaskService {
       companyId,
       actor.role === 'ADMIN',
       async (manager, scope) => {
-        if (!(await this.taskSchema(manager)).deletionAvailable)
+        const schema = await this.taskSchema(manager);
+        if (!schema.deletionAvailable)
           throw new ServiceUnavailableException(
             'Task deletion is not available yet.',
           );
@@ -2385,6 +2863,13 @@ export class TaskService {
           actor,
         );
         if (!visible?.canDelete) throw new NotFoundException('Task not found.');
+        if (schema.reschedulesAvailable)
+          await cancelAssignmentReschedules(
+            manager,
+            scope.companyId,
+            task.id,
+            null,
+          );
 
         const key = [scope.companyId, task.id];
         await manager.query(
@@ -2439,15 +2924,18 @@ export class TaskService {
   async dailyUpdate(authorization: string, company: string, date?: unknown) {
     const actor = await this.employeeDailyActor(authorization);
     const localDate = parseDailyUpdateDate(date);
-    return this.core.scoped(actor, company, false, async (manager, scope) =>
-      employeeDailySummary(
+    return this.core.scoped(actor, company, false, async (manager, scope) => {
+      const schema = await this.taskSchema(manager);
+      return employeeDailySummary(
         manager,
         scope,
         actor.id,
         localDate,
-        (await this.taskSchema(manager)).hierarchyAvailable,
-      ),
-    );
+        schema.hierarchyAvailable,
+        schema.reportingAvailable,
+        schema.reschedulesAvailable,
+      );
+    });
   }
 
   async submitDailyUpdate(
@@ -2462,15 +2950,18 @@ export class TaskService {
         throw new BadRequestException('Specify only the daily update date.');
     }
     const localDate = parseDailyUpdateDate(body?.localDate);
-    return this.core.scoped(actor, company, false, async (manager, scope) =>
-      submitEmployeeDay(
+    return this.core.scoped(actor, company, false, async (manager, scope) => {
+      const schema = await this.taskSchema(manager);
+      return submitEmployeeDay(
         manager,
         scope,
         actor.id,
         localDate,
-        (await this.taskSchema(manager)).hierarchyAvailable,
-      ),
-    );
+        schema.hierarchyAvailable,
+        schema.reportingAvailable,
+        schema.reschedulesAvailable,
+      );
+    });
   }
 
   async hierarchy(authorization: string, company: string, date?: unknown) {
@@ -2554,11 +3045,12 @@ export class TaskService {
           manager,
           {
             ...scope,
-            employeeId: item.employeeId,
+            employeeId: item.temporaryEmployeeId ? null : item.employeeId,
             supervisorDepartmentIds: undefined,
           },
           item.taskId,
           item.progressUpdateId,
+          Boolean(item.temporaryEmployeeId),
         );
       },
     );
@@ -2631,7 +3123,7 @@ export class TaskService {
     body: TemporaryProgressInput,
     upload?: Parameters<typeof completionPhoto>[0],
   ) {
-    const actor = await this.progressActor(authorization, true);
+    const actor = await this.progressActor(authorization);
     const assignmentKey = id(assignmentId);
     requireTaskBody(body);
     rejectDirectStatus(body);
@@ -2662,51 +3154,112 @@ export class TaskService {
     assignmentKey: string,
     submission: ProgressSubmission,
     photo: ProgressPhoto | null,
+    expectedBoundary?: string | null,
   ): Promise<ProgressTarget> {
-    if (!(await this.taskSchema(manager)).temporaryAvailable)
+    const schema = await this.taskSchema(manager);
+    const employee = actor.role === 'EMPLOYEE';
+    if (employee && !schema.reportingAvailable) throw new ForbiddenException();
+    if (!schema.temporaryAvailable)
       throw new ServiceUnavailableException(
         'Temporary assignments are unavailable until the database is updated.',
       );
-    const task = await this.lockTask(manager, scope.companyId, taskId);
+    if (schema.reportingAvailable)
+      await lockHierarchyCompany(manager, scope.companyId);
+    const missing = employee
+      ? new ForbiddenException('You are not the report collector.')
+      : new NotFoundException('Temporary assignment not found.');
+    const task = await this.lockTask(
+      manager,
+      scope.companyId,
+      taskId,
+      'UPDATE',
+      missing,
+    );
     if (
       !task.department_id ||
-      !scope.supervisorDepartmentIds?.includes(task.department_id)
+      (!employee &&
+        !scope.supervisorDepartmentIds?.includes(task.department_id))
     )
-      throw new NotFoundException('Temporary assignment not found.');
+      throw missing;
 
     const [assignment]: {
       status: string;
       temporary_employee_id: string;
       recorded_at: string;
+      completed_at?: string;
+      changed_at?: string;
+      revision?: number;
+      fresh_collector?: boolean;
+      submitted?: boolean;
+      rejection_id?: string;
+      frozen?: boolean;
     }[] = await manager.query(
       `SELECT a.status, a.temporary_employee_id, clock_timestamp()::text AS recorded_at
+         ${schema.reschedulesAvailable ? `, NOT (${unfrozenAssignment('a')}) AS frozen` : ''}
+         ${
+           schema.reportingAvailable
+             ? `, a.completed_at::text, r.changed_at::text, r.revision,
+           r.revision > 1 AND NOT EXISTS (SELECT 1 FROM public.task_progress_updates p
+             WHERE p.company_id = a.company_id AND p.assignment_id = a.id AND p.recorded_at >= r.changed_at) AS fresh_collector,
+           EXISTS (SELECT 1 FROM public.temporary_reporting_submissions s WHERE s.company_id = r.company_id AND s.assignment_id = r.assignment_id) AS submitted,
+           (SELECT h.id FROM public.task_hierarchy_events h WHERE h.company_id = a.company_id AND h.assignment_id = a.id
+             AND ${employeeReworkEvent('h')} ORDER BY h.occurred_at DESC,h.id DESC LIMIT 1) AS rejection_id`
+             : ''
+         }
          FROM public.task_assignments a
          JOIN public.tasks t ON t.company_id = a.company_id AND t.id = a.task_id
          JOIN public.temporary_employees te ON te.company_id = a.company_id
            AND te.id = a.temporary_employee_id AND te.department_id = t.department_id
+         ${schema.reportingAvailable ? 'LEFT JOIN public.temporary_reporting_responsibilities r ON r.company_id = a.company_id AND r.assignment_id = a.id' : ''}
          WHERE a.company_id = $1 AND a.task_id = $2 AND a.id = $3
            AND a.assignment_type = 'TEMPORARY' AND a.unassigned_at IS NULL
-           AND ${temporaryAssignmentSupervisor('a', 't', { includeTemporaryHandoff: true })} = $4::uuid
+           AND ${
+             employee
+               ? `r.collector_employee_id = $5 AND ${employeeTaskDepartmentAccess('t', '$5')} AND EXISTS (
+             SELECT 1 FROM public.company_memberships m
+             JOIN public.employees active_collector ON active_collector.company_id = m.company_id AND active_collector.id = m.employee_id AND active_collector.is_active
+             JOIN public.users u ON u.id = m.user_id AND u.is_active AND u.role = m.role AND u.auth_version = $6
+             WHERE m.company_id = r.company_id AND m.employee_id = $5 AND m.user_id = $4 AND m.role = 'EMPLOYEE' AND m.is_active)`
+               : `${temporaryAssignmentSupervisor('a', 't', { includeTemporaryHandoff: true })} = $4::uuid${schema.reportingAvailable ? ' AND r.collector_employee_id IS NULL' : ''}`
+           }
          FOR UPDATE OF a`,
-      [scope.companyId, task.id, assignmentKey, actor.id],
+      [
+        scope.companyId,
+        task.id,
+        assignmentKey,
+        actor.id,
+        ...(employee ? [scope.employeeId, actor.auth_version] : []),
+      ],
     );
-    if (!assignment)
-      throw new NotFoundException('Temporary assignment not found.');
+    if (!assignment) throw missing;
+    if (employee && submission.action === 'INCOMPLETE')
+      throw new BadRequestException('Choose Done or Working.');
+    const reviewBoundary = assignment.revision
+      ? `${actor.id}:${assignment.revision}:${assignment.rejection_id ?? ''}`
+      : null;
+    if (expectedBoundary !== undefined && expectedBoundary !== reviewBoundary)
+      throw new ConflictException(
+        'The report responsibility or review changed. Refresh the task.',
+      );
     const target = {
       assignmentId: assignmentKey,
       departmentId: task.department_id,
       status: assignment.status,
       recordedAt: assignment.recorded_at,
       temporaryEmployeeId: assignment.temporary_employee_id,
+      reviewBoundary,
     };
     const { action, requestKey, note, reason } = submission;
     const terminalReplay =
-      action === 'COMPLETED' && assignment.status === 'COMPLETED';
+      !employee &&
+      !assignment.fresh_collector &&
+      action === 'COMPLETED' &&
+      assignment.status === 'COMPLETED';
     if (requestKey || terminalReplay) {
       const [replay]: ProgressReplay[] = await manager.query(
         `SELECT kind::text = $4 AND note IS NOT DISTINCT FROM $5
              AND incomplete_reason IS NOT DISTINCT FROM $6 AND recorded_by_user_id = $8
-             AND photo_mime IS NOT DISTINCT FROM $9 AS matches,
+             AND photo_mime IS NOT DISTINCT FROM $9 ${assignment.changed_at ? 'AND recorded_at >= $10::timestamptz' : ''} AS matches,
              photo_bytes AS bytes, photo_sha256 AS sha256, photo_size_bytes AS size
            FROM public.task_progress_updates
            WHERE company_id = $1 AND assignment_id = $2 AND source = 'WEB'
@@ -2722,6 +3275,7 @@ export class TaskService {
           terminalReplay,
           actor.id,
           photo?.mime ?? null,
+          ...(assignment.changed_at ? [assignment.changed_at] : []),
         ],
       );
       if (replay) {
@@ -2732,8 +3286,22 @@ export class TaskService {
         return { ...target, replay: true };
       }
     }
-    if (assignment.status !== 'IN_PROGRESS')
+    if (assignment.frozen)
+      throw new ConflictException('This assignment is frozen.');
+    if (
+      !employee &&
+      !assignment.fresh_collector &&
+      assignment.status !== 'IN_PROGRESS'
+    )
       throw new ConflictException('This assignment is already completed.');
+    if (employee)
+      target.recordedAt = await checkOpenEmployeeDay(
+        manager,
+        scope,
+        assignment.submitted ? assignment.completed_at : null,
+        { taskId: task.id, assignmentId: assignmentKey, actorId: actor.id },
+        true,
+      );
     return { ...target, replay: false };
   }
 
@@ -2778,6 +3346,23 @@ export class TaskService {
   ) {
     const { requestKey } = submission;
     const ownAssignmentOnly = temporaryAssignmentId === undefined;
+    const updatedTask = async (
+      manager: EntityManager,
+      scope: WorkScope,
+      viewer: Actor,
+    ) => {
+      const webEmployee = viewer.role === 'EMPLOYEE';
+      return (
+        await this.read(
+          manager,
+          scope,
+          {},
+          taskId,
+          ownAssignmentOnly && !webEmployee,
+          webEmployee || temporaryAssignmentId ? viewer : undefined,
+        )
+      )[0];
+    };
     const checkTarget = (
       manager: EntityManager,
       currentActor: Actor,
@@ -2794,6 +3379,7 @@ export class TaskService {
             temporaryAssignmentId,
             submission,
             photo,
+            expectedReviewBoundary,
           )
         : this.checkProgressTarget(
             manager,
@@ -2830,9 +3416,7 @@ export class TaskService {
               null,
             );
           }
-          return (
-            await this.read(manager, scope, {}, taskId, ownAssignmentOnly)
-          )[0];
+          return updatedTask(manager, scope, actor);
         },
       );
     }
@@ -2863,29 +3447,31 @@ export class TaskService {
           if (target.replay)
             return {
               replay: true as const,
-              task: (
-                await this.read(manager, scope, {}, taskId, ownAssignmentOnly)
-              )[0],
+              task: await updatedTask(manager, scope, currentActor),
             };
 
+          const submissionSha256 = target.reviewBoundary
+            ? createHash('sha256')
+                .update(
+                  JSON.stringify([
+                    reservation.submissionSha256,
+                    target.reviewBoundary,
+                  ]),
+                )
+                .digest('hex')
+            : reservation.submissionSha256;
+          const operationKey =
+            temporaryAssignmentId &&
+            target.reviewBoundary &&
+            reservation.operationKey.startsWith('completed:')
+              ? `completed:${submissionSha256}`
+              : reservation.operationKey;
           const fileId = await reserveProgressPhoto(
             manager,
             scope.companyId,
             target.assignmentId,
             requestKey,
-            target.reviewBoundary
-              ? {
-                  ...reservation,
-                  submissionSha256: createHash('sha256')
-                    .update(
-                      JSON.stringify([
-                        reservation.submissionSha256,
-                        target.reviewBoundary,
-                      ]),
-                    )
-                    .digest('hex'),
-                }
-              : reservation,
+            { operationKey, submissionSha256 },
             candidate,
           );
           return {
@@ -2902,10 +3488,7 @@ export class TaskService {
     const drive = this.taskPhotoDrive();
     if (!prepared.fileId) {
       const candidate = await drive.reservePhotoFileId();
-      const currentActor = await this.progressActor(
-        authorization,
-        !ownAssignmentOnly,
-      );
+      const currentActor = await this.progressActor(authorization);
       prepared = await prepare(
         currentActor,
         prepared.assignmentId,
@@ -2922,10 +3505,7 @@ export class TaskService {
     // The reservation is committed before contacting Drive. A failed upload or
     // progress transaction leaves the same ID available for an eligible retry.
     const saved = await drive.uploadTaskPhoto(prepared.fileId, photo);
-    const currentActor = await this.progressActor(
-      authorization,
-      !ownAssignmentOnly,
-    );
+    const currentActor = await this.progressActor(authorization);
     const assignmentId = prepared.assignmentId;
     return this.core.scoped(
       currentActor,
@@ -2960,9 +3540,7 @@ export class TaskService {
             [scope.companyId, assignmentId, saved.fileId],
           );
         }
-        return (
-          await this.read(manager, scope, {}, taskId, ownAssignmentOnly)
-        )[0];
+        return updatedTask(manager, scope, currentActor);
       },
     );
   }
@@ -2975,9 +3553,9 @@ export class TaskService {
     return this.drive;
   }
 
-  private async progressActor(authorization: string, temporary = false) {
+  private async progressActor(authorization: string) {
     const actor = await this.core.actor(authorization);
-    if (actor.role !== 'SUPERVISOR' && (temporary || actor.role !== 'EMPLOYEE'))
+    if (actor.role !== 'SUPERVISOR' && actor.role !== 'EMPLOYEE')
       throw new ForbiddenException();
     return actor;
   }
@@ -2993,6 +3571,9 @@ export class TaskService {
     expectedReviewBoundary?: string | null,
   ): Promise<ProgressTarget> {
     const taskKey = id(taskId);
+    const schema = await this.taskSchema(manager);
+    if (schema.reschedulesAvailable)
+      await lockHierarchyCompany(manager, scope.companyId);
     const [assignment]: { id: string }[] = await manager.query(
       `SELECT id FROM public.task_assignments
        WHERE company_id = $1 AND task_id = $2 AND employee_id = $3 AND unassigned_at IS NULL`,
@@ -3013,13 +3594,16 @@ export class TaskService {
       const [visible] = await this.read(manager, scope, {}, taskKey, true);
       if (!visible) throw new NotFoundException('Task not found.');
     }
-    const [current]: { status: string; completedAt: string | null }[] =
-      await manager.query(
-        `SELECT status, completed_at::text AS "completedAt" FROM public.task_assignments
+    const [current]: {
+      status: string;
+      completedAt: string | null;
+      frozen?: boolean;
+    }[] = await manager.query(
+      `SELECT status, completed_at::text AS "completedAt"${schema.reschedulesAvailable ? `, NOT (${unfrozenAssignment('task_assignments')}) AS frozen` : ''} FROM public.task_assignments
        WHERE company_id = $1 AND id = $2 AND task_id = $3 AND employee_id = $4
          AND unassigned_at IS NULL FOR UPDATE`,
-        [scope.companyId, assignment.id, taskKey, scope.employeeId],
-      );
+      [scope.companyId, assignment.id, taskKey, scope.employeeId],
+    );
     if (!current) throw new NotFoundException('Task not found.');
 
     const { action, requestKey, note, amount, reason } = submission;
@@ -3066,6 +3650,8 @@ export class TaskService {
         return { ...target, replay: true };
       }
     }
+    if (current.frozen)
+      throw new ConflictException('This assignment is frozen.');
     if (
       current.status !== 'IN_PROGRESS' &&
       !(
@@ -3085,9 +3671,7 @@ export class TaskService {
     }
     if (employeeQuickUpdate && note === null)
       throw new BadRequestException('Enter a note for this task update.');
-    const hierarchyAvailable =
-      employeeQuickUpdate &&
-      (await this.taskSchema(manager)).hierarchyAvailable;
+    const hierarchyAvailable = employeeQuickUpdate && schema.hierarchyAvailable;
     let reviewBoundary: string | null | undefined;
     if (photo && hierarchyAvailable) {
       const [rejection]: { id: string }[] = await manager.query(

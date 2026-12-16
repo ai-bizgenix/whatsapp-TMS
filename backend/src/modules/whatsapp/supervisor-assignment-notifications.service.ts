@@ -3,6 +3,11 @@ import { randomUUID } from 'node:crypto';
 import type { EntityManager } from 'typeorm';
 import { type Actor, CoreService } from '../core/core.service';
 import { readForwardCandidates } from '../task/task-forwarding';
+import {
+  reschedulesAvailable,
+  effectiveAssignmentDue,
+  unfrozenAssignment,
+} from '../task/task-reschedule-visibility';
 import { interactiveLabel } from './dashboard-interactive';
 import { MetaWhatsappClient, type SendResult } from './meta-whatsapp.client';
 import {
@@ -122,6 +127,7 @@ export class SupervisorAssignmentNotifications {
       : process.env.TMS_DISABLE_WHATSAPP === 'true'
         ? 'DELIVERY_DISABLED'
         : windowUnconfirmed;
+    const reschedules = await reschedulesAvailable(manager);
     const intents: { id: string }[] = await manager.query(
       `INSERT INTO public.whatsapp_messages (
          company_id, provider_channel_id, direction, kind, state, outbound_intent_key,
@@ -129,10 +135,11 @@ export class SupervisorAssignmentNotifications {
        SELECT a.company_id, $5, 'OUTBOUND', 'REPLY', 'QUEUED',
          'supervisor-assignment:' || a.id, e.whatsapp_number, e.id, t.id, a.id,
          jsonb_build_object('purpose', '${purpose}', 'title', t.title, 'assignedBy', $4::text,
-           'dueDate', to_char(t.due_at AT TIME ZONE c.timezone, 'DD-MM-YYYY')), $6
+           'dueDate', to_char(${reschedules ? effectiveAssignmentDue('a', 't') : 't.due_at'} AT TIME ZONE c.timezone, 'DD-MM-YYYY')), $6
        ${supervisorAssignment}
        WHERE a.company_id = $1 AND a.id = ANY($2::uuid[]) AND a.assigned_by_user_id = $3
          AND ${activeAssignment}
+         ${reschedules ? `AND ${unfrozenAssignment('a')}` : ''}
        ON CONFLICT (company_id, outbound_intent_key) WHERE direction = 'OUTBOUND' DO NOTHING
        RETURNING id`,
       [
@@ -176,11 +183,13 @@ export class SupervisorAssignmentNotifications {
       companyId,
       false,
       async (manager, scope) => {
+        const reschedules = await reschedulesAvailable(manager);
         const rows: { id: string }[] = await manager.query(
           `SELECT n.id ${intentAssignment}
            JOIN public.whatsapp_messages msg ON msg.company_id = a.company_id AND msg.id = $2
            WHERE ${queuedIntent} AND u.id = $4 AND e.id = $5 AND ${windowDeferred}
              AND ${qualifyingWindow}
+             ${reschedules ? `AND ${unfrozenAssignment('a')}` : ''}
            ORDER BY n.created_at, n.id LIMIT ${windowRetryLimit}`,
           [scope.companyId, evidenceId, channel, actor.id, scope.employeeId],
         );
@@ -339,7 +348,7 @@ export class SupervisorAssignmentNotifications {
     };
   }
 
-  private claim(
+  private async claim(
     manager: EntityManager,
     companyId: string,
     intentId: string,
@@ -347,12 +356,14 @@ export class SupervisorAssignmentNotifications {
     leaseToken: string,
     recipientUserId: string | null,
   ): Promise<ClaimedNotification[]> {
+    const reschedules = await reschedulesAvailable(manager);
     // Accept explicit webhook evidence and provider-stamped task command rows.
     // A SENDING row is never reclaimed: the provider may already have accepted it.
     return manager.query(
       `WITH eligible AS (
          SELECT n.id, n.attempt_count, t.department_id, u.id AS supervisor_id,
            u.auth_version, incoming.id AS evidence_id,
+           to_char(${reschedules ? effectiveAssignmentDue('a', 't') : 't.due_at'} AT TIME ZONE c.timezone, 'DD-MM-YYYY') AS due_date,
            incoming.provider_occurred_at + interval '24 hours' AS window_expires_at
          ${intentAssignment}
          JOIN LATERAL (
@@ -361,6 +372,7 @@ export class SupervisorAssignmentNotifications {
            ORDER BY msg.provider_occurred_at DESC, msg.id LIMIT 1
          ) incoming ON true
          WHERE ${queuedIntent} AND n.id = $2
+           ${reschedules ? `AND ${unfrozenAssignment('a')}` : ''}
            AND ($5::uuid IS NULL OR (u.id = $5 AND ${windowDeferred}))
        ), claimed AS (
          UPDATE public.whatsapp_messages n
@@ -372,7 +384,7 @@ export class SupervisorAssignmentNotifications {
          RETURNING n.peer_number AS "peerNumber", n.task_id AS "taskId",
            eligible.department_id AS "departmentId", eligible.supervisor_id AS "supervisorId",
            eligible.auth_version AS "authVersion", n.content->>'title' AS title,
-           n.content->>'assignedBy' AS "assignedBy", n.content->>'dueDate' AS "dueDate",
+           n.content->>'assignedBy' AS "assignedBy", eligible.due_date AS "dueDate",
            eligible.window_expires_at AS "windowExpiresAt"
        ) SELECT * FROM claimed`,
       [companyId, intentId, channel, leaseToken, recipientUserId],

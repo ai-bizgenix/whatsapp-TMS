@@ -5,6 +5,15 @@ import { DashboardService } from './dashboard.service';
 export class DashboardController {
   constructor(private readonly dashboardService: DashboardService) {}
 
+  @Get('overview')
+  @Header('Cache-Control', 'private, no-store')
+  getOverview(
+    @Headers('authorization') authorization: string,
+    @Headers('x-company-id') companyId: string,
+  ) {
+    return this.dashboardService.getOverview(authorization, companyId);
+  }
+
   @Get()
   @Header('Cache-Control', 'private, no-store')
   getDashboard(

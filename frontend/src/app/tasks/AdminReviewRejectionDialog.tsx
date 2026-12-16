@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react';
 import { ApiError } from '../lib/api';
 import { hierarchyMessageLimit } from './task-hierarchy';
-import type { HierarchyReviewItem } from './task-hierarchy-data';
+import { reviewEmployeeName, type HierarchyReviewItem } from './task-hierarchy-data';
 import styles from './SupervisorTaskReviews.module.css';
 
 type ReviewTarget = Pick<HierarchyReviewItem, 'id' | 'revision'>;
@@ -104,7 +104,7 @@ export function AdminReviewRejectionDialog({ target, currentItems, pending, onCl
       <h2 id={titleId}>{title}</h2>
       <p id={contextId} className={styles.context}>
         {bulk ? `${target.items.length} ${target.items.length === 1 ? 'review' : 'reviews'} selected`
-          : selected && `${selected.title} — ${selected.employeeName}`}
+          : selected && `${selected.title} — ${reviewEmployeeName(selected)}`}
       </p>
       <form ref={form} className={styles.form} aria-busy={busy} noValidate onSubmit={(event) => void submit(event)}>
         {bulk ? (
@@ -126,13 +126,14 @@ export function AdminReviewRejectionDialog({ target, currentItems, pending, onCl
         ) : null}
         {separate ? (
           <ul className="grid min-w-0 gap-3">
-            {target.items.map(({ id, title: task, employeeName }) => {
+            {target.items.map((item) => {
+              const { id, title: task } = item;
               const inputId = `${fieldId}-${id}`;
               const fieldInvalid = attempted && !remarks[id]?.trim();
               return (
                 <li key={id} className="grid min-w-0 gap-1">
                   <label htmlFor={inputId} className="text-sm font-semibold">
-                    <span className="sr-only">Rejection remark for </span>{task} — {employeeName}
+                    <span className="sr-only">Rejection remark for </span>{task} — {reviewEmployeeName(item)}
                   </label>
                   <textarea id={inputId} name={id} className={fieldClass} rows={2} value={remarks[id] ?? ''}
                     disabled={busy} required maxLength={hierarchyMessageLimit} aria-invalid={fieldInvalid || undefined}
@@ -155,7 +156,7 @@ export function AdminReviewRejectionDialog({ target, currentItems, pending, onCl
               <details>
                 <summary className="min-h-11 cursor-pointer py-3 text-sm font-semibold">Show selected reviews</summary>
                 <ul className="list-disc space-y-1 ps-5 text-sm">
-                  {target.items.map((item) => <li key={item.id}>{item.title} — {item.employeeName}</li>)}
+                  {target.items.map((item) => <li key={item.id}>{item.title} — {reviewEmployeeName(item)}</li>)}
                 </ul>
               </details>
             ) : null}

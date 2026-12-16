@@ -19,6 +19,7 @@ import {
   readPagination,
   type PageQuery,
 } from '../core/database-page';
+import { employeeTaskDepartmentAccess } from '../task/task-visibility';
 
 type Recipient = { id: string; name: string; role: Role };
 type Conversation = {
@@ -56,7 +57,14 @@ type Preview = {
   createdAt: Date;
   count: number;
 };
-export type AssistanceInput = { message?: unknown; recipientId?: unknown };
+export type TaskAssistanceQuery = PageQuery & {
+  reportingAssignmentId?: unknown;
+};
+export type AssistanceInput = {
+  message?: unknown;
+  recipientId?: unknown;
+  reportingAssignmentId?: unknown;
+};
 
 const conversationQuery = `SELECT c.id, c.company_id AS "companyId", c.task_id AS "taskId",
     t.reference_id AS "taskReferenceId", t.title AS "taskTitle",
@@ -108,24 +116,60 @@ function messageText(input: unknown) {
 export class AssistanceService {
   constructor(private readonly core: CoreService) {}
 
+  private async reportingAssignmentId(
+    manager: EntityManager,
+    actor: Actor,
+    value: unknown,
+  ) {
+    if (value === undefined) return undefined;
+    const assignment = id(value);
+    if (actor.role !== 'EMPLOYEE')
+      throw new NotFoundException('Task not found.');
+    const [schema]: { available: boolean }[] = await manager.query(
+      `SELECT to_regclass('public.temporary_reporting_responsibilities') IS NOT NULL AS available`,
+    );
+    if (!schema?.available) throw new NotFoundException('Task not found.');
+    return assignment;
+  }
+
   private async assignment(
     manager: EntityManager,
     scope: WorkScope,
     taskId: string,
+    reportId?: string,
+    lockTask = false,
   ) {
+    const reporting = reportId
+      ? `JOIN public.temporary_reporting_responsibilities r ON r.company_id = a.company_id
+           AND r.task_id = a.task_id AND r.assignment_id = a.id AND r.collector_employee_id = $3
+         JOIN public.temporary_employees te ON te.company_id = a.company_id
+           AND te.id = a.temporary_employee_id AND te.department_id = t.department_id`
+      : '';
+    const eligible = reportId
+      ? `a.id = $4 AND a.assignment_type = 'TEMPORARY' AND t.deleted_at IS NULL
+         AND ${employeeTaskDepartmentAccess('t', '$3')}`
+      : 'a.employee_id = $3';
     const [row]: {
       id: string | null;
       name: string | null;
       role: Role | null;
     }[] = await manager.query(
       `SELECT u.id, u.display_name AS name, u.role
-       FROM public.task_assignments a
+       FROM public.tasks t
+       JOIN public.task_assignments a ON a.company_id = t.company_id AND a.task_id = t.id
+       ${reporting}
        LEFT JOIN public.company_memberships m ON m.company_id = a.company_id
-         AND m.user_id = a.assigned_by_user_id AND m.is_active
+         AND m.user_id = ${reportId ? "r.supervisor_user_id AND m.role = 'SUPERVISOR'" : 'a.assigned_by_user_id'}
+         AND m.is_active
        LEFT JOIN public.users u ON u.id = m.user_id AND u.role = m.role AND u.is_active
-       WHERE a.company_id = $1 AND a.task_id = $2 AND a.employee_id = $3
-         AND a.unassigned_at IS NULL`,
-      [scope.companyId, taskId, scope.employeeId],
+       WHERE t.company_id = $1 AND t.id = $2 AND a.unassigned_at IS NULL AND ${eligible}
+       ${lockTask ? 'FOR NO KEY UPDATE OF t' : ''}`,
+      [
+        scope.companyId,
+        taskId,
+        scope.employeeId,
+        ...(reportId ? [reportId] : []),
+      ],
     );
     if (!row) return undefined;
     const { id, name, role } = row;
@@ -152,7 +196,7 @@ export class AssistanceService {
     auth: string,
     company: string | undefined,
     taskId: string,
-    query: PageQuery = {},
+    query: TaskAssistanceQuery = {},
   ) {
     const actor = await this.core.actor(auth);
     const task = id(taskId);
@@ -161,7 +205,14 @@ export class AssistanceService {
       company,
       false,
       async (manager, scope) => {
-        const assignment = await this.assignment(manager, scope, task);
+        const report = await this.reportingAssignmentId(
+          manager,
+          actor,
+          query.reportingAssignmentId,
+        );
+        const assignment = await this.assignment(manager, scope, task, report);
+        if (report && !assignment)
+          throw new NotFoundException('Task not found.');
         const { items: conversations, ...pagination } =
           await databasePage<Conversation>(
             manager,
@@ -199,18 +250,22 @@ export class AssistanceService {
       company,
       false,
       async (manager, scope) => {
-        // Serialize requests and task edits before checking the active assignment.
-        const [locked]: { id: string }[] = await manager.query(
-          `SELECT t.id FROM public.tasks t
-           WHERE t.company_id = $1 AND t.id = $2 AND EXISTS (
-             SELECT 1 FROM public.task_assignments a
-             WHERE a.company_id = t.company_id AND a.task_id = t.id
-               AND a.employee_id = $3 AND a.unassigned_at IS NULL
-           ) FOR NO KEY UPDATE OF t`,
-          [scope.companyId, task, scope.employeeId],
+        const report = await this.reportingAssignmentId(
+          manager,
+          actor,
+          body?.reportingAssignmentId,
+        );
+        // Collector changes and other task edits take the same task lock.
+        // Re-read the assignment in a fresh statement after any lock wait.
+        const locked = await this.assignment(
+          manager,
+          scope,
+          task,
+          report,
+          true,
         );
         const assignment =
-          locked && (await this.assignment(manager, scope, task));
+          locked && (await this.assignment(manager, scope, task, report));
         if (!assignment) throw new NotFoundException('Task not found.');
         const recipient = assignment.recipient;
         if (!recipient || recipient.id === actor.id)
@@ -222,7 +277,9 @@ export class AssistanceService {
           id(body.recipientId) !== recipient.id
         )
           throw new ForbiddenException(
-            'Only the person who assigned this task can receive the request.',
+            report
+              ? 'Only the supervisor who assigned this report can receive the request.'
+              : 'Only the person who assigned this task can receive the request.',
           );
         if (await this.hasRequest(manager, scope.companyId, task, actor.id))
           throw new ConflictException(

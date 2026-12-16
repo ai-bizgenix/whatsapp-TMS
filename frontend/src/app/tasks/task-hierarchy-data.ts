@@ -33,6 +33,8 @@ export type HierarchyReviewItem = {
   employeeId: string;
   employeeUserId: string;
   employeeName: string;
+  temporaryEmployeeId?: string | null;
+  temporaryEmployeeName?: string | null;
   localDate: string;
   progressUpdateId: string;
   note: string | null;
@@ -75,6 +77,10 @@ export type TaskHierarchy = {
     taskId: string;
     assignmentId: string;
     message: string;
+    temporaryEmployeeId?: string | null;
+    temporaryEmployeeName?: string | null;
+    progressUpdateId?: string | null;
+    hasPhoto?: boolean;
   }[];
 };
 
@@ -102,6 +108,14 @@ export function hierarchyRejectionRemarks(events: readonly HierarchyEvent[]) {
     (type === 'SUPERVISOR_REJECTED' || type === 'ADMIN_REJECTED'));
 }
 
+export function reviewEmployeeName(item: HierarchyReviewItem) {
+  return item.temporaryEmployeeName ? `${item.employeeName} for ${item.temporaryEmployeeName}` : item.employeeName;
+}
+
+function reviewBranch(item: HierarchyReviewItem) {
+  return item.temporaryEmployeeId ? `report:${item.assignmentId}` : item.employeeId;
+}
+
 export function supervisorReviewRows(items: readonly HierarchyReviewItem[]) {
   const itemsByTask = new Map<string, HierarchyReviewItem[]>();
   for (const item of items) {
@@ -114,24 +128,25 @@ export function supervisorReviewRows(items: readonly HierarchyReviewItem[]) {
     const latest = new Map<string, HierarchyReviewItem>();
     const remarks = new Map<string, HierarchyEvent[]>();
     for (const item of taskItems) {
-      const prior = latest.get(item.employeeId);
+      const branch = reviewBranch(item);
+      const prior = latest.get(branch);
       if (!prior || (item.active && !prior.active) ||
-        (item.active === prior.active && Date.parse(item.recordedAt) > Date.parse(prior.recordedAt))) latest.set(item.employeeId, item);
+        (item.active === prior.active && Date.parse(item.recordedAt) > Date.parse(prior.recordedAt))) latest.set(branch, item);
       const itemRemarks = hierarchyRejectionRemarks(item.events);
       if (itemRemarks.length) remarks.set(item.assignmentId, [...(remarks.get(item.assignmentId) ?? []), ...itemRemarks]);
     }
     const evidence = [...latest.values()];
     const actions = [...evidence, ...taskItems.filter((item) => item.active &&
-      item.stage === 'SUPERVISOR_REWORK' && latest.get(item.employeeId)?.id !== item.id)];
+      item.stage === 'SUPERVISOR_REWORK' && latest.get(reviewBranch(item))?.id !== item.id)];
     return [taskId, { evidence, actions, remarks }];
   }));
 }
 
-export function employeeHierarchyByTask(items: readonly HierarchyReviewItem[]) {
+export function employeeHierarchyByTask(items: readonly HierarchyReviewItem[], keyBy: 'taskId' | 'assignmentId' = 'taskId') {
   const byTask = new Map<string, { latest: HierarchyReviewItem; rejection?: HierarchyEvent }>();
   for (const item of items) {
     if (!item.active) continue;
-    const prior = byTask.get(item.taskId);
+    const prior = byTask.get(item[keyBy]);
     const latest = !prior || Date.parse(item.recordedAt) > Date.parse(prior.latest.recordedAt)
       ? item : prior.latest;
     let rejection = prior?.rejection;
@@ -142,7 +157,7 @@ export function employeeHierarchyByTask(items: readonly HierarchyReviewItem[]) {
         rejection = event;
       }
     }
-    byTask.set(item.taskId, { latest, rejection });
+    byTask.set(item[keyBy], { latest, rejection });
   }
   return byTask;
 }

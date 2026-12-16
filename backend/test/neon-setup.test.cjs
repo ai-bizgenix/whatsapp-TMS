@@ -69,7 +69,8 @@ test('Neon driver settings enforce verified TLS, retain channel binding and use 
   );
   assert.equal(options.ssl.rejectUnauthorized, true);
   assert.equal(options.extra.enableChannelBinding, true);
-  assert.equal(options.extra.max, 3);
+  assert.equal(options.extra.max, 5);
+  assert.equal(options.connectTimeoutMS, 60000);
   const client = new Client({
     connectionString: options.url,
     host: options.host,
@@ -223,6 +224,52 @@ test('runtime verifies identity and TLS and rejects superuser logins', async (t)
   } finally {
     delete require.cache[modulePath];
     process.env = original;
+  }
+});
+
+test('failed startup metadata query drains its pool before another initialization', async (t) => {
+  const original = process.env;
+  const modulePath = require.resolve('../src/database/data-source.ts');
+  const failure = Object.assign(new Error('Synthetic metadata failure'), { code: '57014' });
+  let source;
+  let failedPool;
+  const connect = t.mock.method(Client.prototype, 'connect', (callback) => process.nextTick(callback));
+  t.mock.method(Client.prototype, 'end', (callback) => process.nextTick(callback));
+  t.mock.method(Client.prototype, 'query', async (sql) => {
+    if (sql === 'SELECT version()') {
+      if (!failedPool) {
+        failedPool = source.driver.master;
+        throw failure;
+      }
+      return { rows: [{ version: 'PostgreSQL 17.0' }] };
+    }
+    assert.equal(sql, 'SELECT * FROM current_schema()');
+    return { rows: [{ current_schema: 'public' }] };
+  });
+  try {
+    process.env = { DATABASE_URL: loopbackUrl, DOTENV_CONFIG_PATH: 'nonexistent-offline-test.env' };
+    source = require(modulePath).AppDataSource;
+    const first = source.initialize();
+    assert.equal(source.initialize(), first);
+    await assert.rejects(first, (error) => error.driverError === failure);
+    assert.equal(source.isInitialized, false);
+    assert.deepEqual(
+      [failedPool.totalCount, failedPool.idleCount, source.driver.connectedQueryRunners.length],
+      [0, 0, 0],
+    );
+    assert.equal(source.driver.master, undefined);
+    assert.equal(connect.mock.callCount(), 1);
+    await source.initialize();
+    assert.equal(source.isInitialized, true);
+    assert.equal(connect.mock.callCount(), 2);
+  } finally {
+    try {
+      if (source?.isInitialized) await source.destroy();
+      else if (source?.driver.master) await source.driver.disconnect();
+    } finally {
+      delete require.cache[modulePath];
+      process.env = original;
+    }
   }
 });
 
@@ -487,7 +534,7 @@ test('maintenance verifies the target and runs the active chain only from a supp
       this.options.url,
       databaseOptions({ DATABASE_URL: expectedUrl }).url,
     );
-    assert.ok([0, 18].includes(this.options.migrations.length));
+    assert.ok([0, 21].includes(this.options.migrations.length));
     if (this.options.migrations.length)
       assert.deepEqual(this.options.migrations.map(({ name }) => name), [
         baseline.name,
@@ -508,6 +555,9 @@ test('maintenance verifies the target and runs the active chain only from a supp
         'AddTaskDeletion1795055400051',
         'CreateTaskRecurrences1795055400052',
         'ExpandTaskRecurrenceMonthDays1795055400053',
+        'CreateTemporaryReportingResponsibilities1795055400054',
+        'CreateTaskRescheduleRequests1795055400055',
+        'CreateWebPush1795055400056',
       ]);
     this.isInitialized = true;
     connectedUrl = new URL(this.options.url);
@@ -621,7 +671,7 @@ test('maintenance verifies the target and runs the active chain only from a supp
     state = { history: [baseline, taskShop, nullableDueDate], populated: true };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateTaskComments1795055400039, RemoveLegacyTaskStatuses1795055400040, RetireForwardingSourceAssignments1795055400041, AddGoogleDriveConnection1795055400042, AddDriveTaskProgressPhotos1795055400043, AddTaskImportance1795055400044, CreateEmployeeDailyTaskSubmissions1795055400045, AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateTaskComments1795055400039, RemoveLegacyTaskStatuses1795055400040, RetireForwardingSourceAssignments1795055400041, AddGoogleDriveConnection1795055400042, AddDriveTaskProgressPhotos1795055400043, AddTaskImportance1795055400044, CreateEmployeeDailyTaskSubmissions1795055400045, AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     await runDatabaseCommand('verify');
     assert.deepEqual(steps.splice(0), readOnly);
     assert.equal(JSON.parse(logs.mock.calls.at(-1).arguments[0]).applied, false);
@@ -642,76 +692,90 @@ test('maintenance verifies the target and runs the active chain only from a supp
     state = { history: [baseline, taskShop, nullableDueDate, comments, statuses, forwarding], populated: true };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AddGoogleDriveConnection1795055400042, AddDriveTaskProgressPhotos1795055400043, AddTaskImportance1795055400044, CreateEmployeeDailyTaskSubmissions1795055400045, AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AddGoogleDriveConnection1795055400042, AddDriveTaskProgressPhotos1795055400043, AddTaskImportance1795055400044, CreateEmployeeDailyTaskSubmissions1795055400045, AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     state = { ...state, history: [...state.history, driveConnection] };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AddDriveTaskProgressPhotos1795055400043, AddTaskImportance1795055400044, CreateEmployeeDailyTaskSubmissions1795055400045, AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AddDriveTaskProgressPhotos1795055400043, AddTaskImportance1795055400044, CreateEmployeeDailyTaskSubmissions1795055400045, AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     await runDatabaseCommand('migrate');
     assert.deepEqual(steps.splice(0), fresh);
     state = { ...state, history: [...state.history, drivePhotos] };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AddTaskImportance1795055400044, CreateEmployeeDailyTaskSubmissions1795055400045, AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AddTaskImportance1795055400044, CreateEmployeeDailyTaskSubmissions1795055400045, AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     await runDatabaseCommand('migrate');
     assert.deepEqual(steps.splice(0), fresh);
     state = { ...state, history: [...state.history, taskImportance] };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateEmployeeDailyTaskSubmissions1795055400045, AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateEmployeeDailyTaskSubmissions1795055400045, AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     await runDatabaseCommand('migrate');
     assert.deepEqual(steps.splice(0), fresh);
     state = { ...state, history: [...state.history, employeeDailySubmissions] };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AllowRepeatedTaskCompletions1795055400046, CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     await runDatabaseCommand('migrate');
     assert.deepEqual(steps.splice(0), fresh);
     state = { ...state, history: [...state.history, repeatedTaskCompletions] };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateTaskHierarchyReview1795055400047, EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     await runDatabaseCommand('migrate');
     assert.deepEqual(steps.splice(0), fresh);
     state = { ...state, history: [...state.history, taskHierarchyReview] };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: EnableDirectTaskHierarchyReview1795055400048, CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     await runDatabaseCommand('migrate');
     assert.deepEqual(steps.splice(0), fresh);
     state = { ...state, history: [...state.history, directTaskHierarchyReview] };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateTemporaryEmployees1795055400049, AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     await runDatabaseCommand('migrate');
     assert.deepEqual(steps.splice(0), fresh);
     state = { ...state, history: [...state.history, temporaryEmployees] };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AddSupervisorUpdatePhotos1795055400050, AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     await runDatabaseCommand('migrate');
     assert.deepEqual(steps.splice(0), fresh);
     const supervisorUpdatePhotos = { id: 15, timestamp: '1795055400050', name: 'AddSupervisorUpdatePhotos1795055400050' };
     state = { ...state, history: [...state.history, supervisorUpdatePhotos] };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: AddTaskDeletion1795055400051, CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     const taskDeletion = { id: 16, timestamp: '1795055400051', name: 'AddTaskDeletion1795055400051' };
     state = { ...state, history: [...state.history, taskDeletion] };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateTaskRecurrences1795055400052, ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     await runDatabaseCommand('migrate');
     assert.deepEqual(steps.splice(0), fresh);
     const taskRecurrences = { id: 17, timestamp: '1795055400052', name: 'CreateTaskRecurrences1795055400052' };
     state = { ...state, history: [...state.history, taskRecurrences] };
     await runDatabaseCommand('status');
     assert.deepEqual(steps.splice(0), readOnly);
-    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: ExpandTaskRecurrenceMonthDays1795055400053\./);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: ExpandTaskRecurrenceMonthDays1795055400053, CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
     await runDatabaseCommand('migrate');
     assert.deepEqual(steps.splice(0), fresh);
     const recurrenceMonthDays = { id: 18, timestamp: '1795055400053', name: 'ExpandTaskRecurrenceMonthDays1795055400053' };
     state = { ...state, history: [...state.history, recurrenceMonthDays] };
+    await runDatabaseCommand('status');
+    assert.deepEqual(steps.splice(0), readOnly);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateTemporaryReportingResponsibilities1795055400054, CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
+    await runDatabaseCommand('migrate');
+    assert.deepEqual(steps.splice(0), fresh);
+    const reporting = { id: 19, timestamp: '1795055400054', name: 'CreateTemporaryReportingResponsibilities1795055400054' };
+    state = { ...state, history: [...state.history, reporting] };
+    await runDatabaseCommand('status');
+    assert.deepEqual(steps.splice(0), readOnly);
+    assert.match(logs.mock.calls.at(-1).arguments[0], /pending migrations: CreateTaskRescheduleRequests1795055400055, CreateWebPush1795055400056\./);
+    await runDatabaseCommand('migrate');
+    assert.deepEqual(steps.splice(0), fresh);
+    const reschedules = { id: 20, timestamp: '1795055400055', name: 'CreateTaskRescheduleRequests1795055400055' };
+    state = { ...state, history: [...state.history, reschedules, { id: 21, timestamp: '1795055400056', name: 'CreateWebPush1795055400056' }] };
     await runDatabaseCommand('migrate');
     assert.deepEqual(steps.splice(0), fresh.filter((step) => step !== 'apply'));
     await runDatabaseCommand('verify');

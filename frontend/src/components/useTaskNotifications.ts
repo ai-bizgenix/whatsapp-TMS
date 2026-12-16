@@ -4,30 +4,30 @@ import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from '
 import { api, ApiError } from '../app/lib/api';
 import { getServerSessionSnapshot, getSessionSnapshot, subscribeSession } from '../app/lib/auth';
 import { useLatestRequest } from '../app/lib/useLatestRequest';
+import { readTaskInbox, type TaskNotice, type TaskNoticeKind } from './task-notification-inbox';
 
-type TaskDeletionNotice = {
-  id: string;
-  companyId: string;
-  taskTitle: string;
-  actorRole: 'ADMIN' | 'SUPERVISOR';
-  createdAt: string;
-};
-type DeletionInbox = { unread: number; previews: TaskDeletionNotice[] };
 type InboxState = {
   scope: string;
-  data?: DeletionInbox;
+  data?: ReturnType<typeof readTaskInbox>;
   error?: string;
   marking?: string;
 };
 
-const path = '/task-deletion-notifications';
-
-export function useTaskDeletionNotifications(recipient: boolean, open: boolean) {
-  const { revision } = useSyncExternalStore(subscribeSession, getSessionSnapshot, getServerSessionSnapshot);
+export function useTaskNotifications(kind: TaskNoticeKind, recipient: boolean, open: boolean) {
+  const path = `/task-${kind}-notifications`;
+  const refreshError = {
+    deletion: 'Could not refresh task deletion notifications.',
+    reporting: 'Could not load report notifications.',
+    reschedule: 'Could not load reschedule notifications.',
+  }[kind];
+  const { revision, user } = useSyncExternalStore(subscribeSession, getSessionSnapshot, getServerSessionSnapshot);
+  const role = user?.roles[0];
+  const companyId = kind === 'reporting' ? user?.companyId : undefined;
   const scope = recipient ? revision : undefined;
   const [state, setState] = useState<InboxState>();
   const current = state?.scope === scope ? state : undefined;
   const pending = useRef<AbortSignal>(undefined);
+  const latestChange = useRef<{ scope: string; id: string | null }>(undefined);
   const reads = useLatestRequest();
   const writes = useLatestRequest();
 
@@ -40,42 +40,55 @@ export function useTaskDeletionNotifications(recipient: boolean, open: boolean) 
     if (scope === undefined || document.visibilityState === 'hidden' || (pending.current && !pending.current.aborted)) return;
     const request = reads.begin();
     try {
-      const data = await api<DeletionInbox>(path, { signal: request.signal });
+      const body = await api<unknown>(path, {
+        headers: companyId ? { 'x-company-id': companyId } : undefined,
+        signal: request.signal,
+      });
       if (!request.isCurrent()) return;
-      if (!Number.isSafeInteger(data?.unread) || data.unread < 0 || !Array.isArray(data.previews)) {
-        update((previous) => ({ ...previous, error: 'Could not refresh task deletion notifications.' }));
+      const data = readTaskInbox(kind, body, role);
+      if (!data) {
+        update((previous) => ({ ...previous, error: refreshError }));
         return;
+      }
+      if (data.latestChangeId !== undefined) {
+        const prior = latestChange.current?.scope === scope ? latestChange.current.id : null;
+        latestChange.current = { scope, id: data.latestChangeId };
+        if (prior !== data.latestChangeId) window.dispatchEvent(new Event(`tms:task-${kind}-changed`));
       }
       update((previous) => ({ ...previous, data, error: undefined }));
     } catch (error) {
       if (!request.isCurrent() || (error instanceof DOMException && error.name === 'AbortError')) return;
-      if (error instanceof ApiError && error.status === 404) {
+      if (kind !== 'reschedule' && error instanceof ApiError && error.status === 404) {
         update((previous) => ({ ...previous, data: undefined, error: undefined }));
         return;
       }
       const denied = error instanceof ApiError && (error.status === 401 || error.status === 403);
       update((previous) => ({
         ...previous, data: denied ? undefined : previous.data,
-        error: 'Could not refresh task deletion notifications.',
+        error: refreshError,
       }));
     }
-  }, [reads, scope, update]);
+  }, [companyId, kind, path, reads, refreshError, role, scope, update]);
 
   useEffect(() => {
     if (scope === undefined) return;
     void refresh();
     const interval = window.setInterval(refresh, 15000);
     document.addEventListener('visibilitychange', refresh);
+    if (kind !== 'deletion') window.addEventListener('focus', refresh);
+    if (kind === 'reschedule') window.addEventListener('tms:task-reschedule-mutated', refresh);
     return () => {
       reads.cancel();
       window.clearInterval(interval);
       document.removeEventListener('visibilitychange', refresh);
+      if (kind !== 'deletion') window.removeEventListener('focus', refresh);
+      if (kind === 'reschedule') window.removeEventListener('tms:task-reschedule-mutated', refresh);
     };
-  }, [open, reads, refresh, scope]);
+  }, [kind, open, reads, refresh, scope]);
 
   useEffect(() => () => writes.cancel(), [scope, writes]);
 
-  async function markRead(notice: TaskDeletionNotice) {
+  async function markRead(notice: TaskNotice) {
     if (scope === undefined || (pending.current && !pending.current.aborted)) return false;
     const request = writes.begin();
     pending.current = request.signal;
@@ -83,14 +96,19 @@ export function useTaskDeletionNotifications(recipient: boolean, open: boolean) 
     update((previous) => ({ ...previous, marking: notice.id, error: undefined }));
     let marked = false;
     try {
-      await api(`${path}/${encodeURIComponent(notice.id)}/read`, {
+      const ack = await api<{ id?: string }>(`${path}/${encodeURIComponent(notice.id)}/read`, {
         method: 'PATCH', headers: { 'x-company-id': notice.companyId }, signal: request.signal,
       });
       if (!request.isCurrent()) return false;
+      if (kind === 'reschedule' && ack?.id !== notice.id) {
+        update((previous) => ({ ...previous, error: 'Could not confirm this notification was marked as read.' }));
+        return false;
+      }
       marked = true;
       update((previous) => ({
         ...previous,
         data: previous.data && {
+          ...previous.data,
           unread: Math.max(0, previous.data.unread - 1),
           previews: previous.data.previews.filter(({ id }) => id !== notice.id),
         },

@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import { DataSource } from 'typeorm';
+import type { PostgresDriver } from 'typeorm/driver/postgres/PostgresDriver';
 import { assertDatabaseDestination } from '../testing/isolation';
 import { installSqlMeasurements } from '../testing/metrics';
 import { databaseOptions } from './connection-options';
@@ -13,7 +14,26 @@ class DestinationGuardedDataSource extends DataSource {
     assertDatabaseDestination(this.options);
     if (this.initializing) return this.initializing;
     if (this.isInitialized) return Promise.resolve(this);
-    const pending = retryDnsInitialization(() => super.initialize())
+    const pending = retryDnsInitialization(async () => {
+      try {
+        return await super.initialize();
+      } catch (error) {
+        // TypeORM opens the pool before its startup metadata queries complete.
+        // At that point destroy() cannot run because isInitialized is still false.
+        const driver = this.driver as PostgresDriver;
+        if (!this.isInitialized && driver.master) {
+          try {
+            await driver.disconnect();
+          } catch (cleanupError) {
+            throw new AggregateError(
+              [error, cleanupError],
+              'Database startup and connection cleanup failed.',
+            );
+          }
+        }
+        throw error;
+      }
+    })
       .then(async (source) => {
         const runner = source.createQueryRunner();
         try {

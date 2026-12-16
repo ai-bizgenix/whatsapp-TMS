@@ -161,6 +161,10 @@ function fixture(employeeCount = 0) {
 
   const query = jest.fn<Promise<unknown[]>, [string, unknown[]]>(
     async (sql, values) => {
+      if (
+        sql.startsWith("SELECT to_regclass('public.task_reschedule_requests')")
+      )
+        return [{ reschedules: true }];
       if (sql.startsWith('SELECT msg.id')) {
         const [scopeCompany, scopeEmployee, senderChannel, providerId, peer] =
           values;

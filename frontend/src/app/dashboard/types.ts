@@ -49,9 +49,34 @@ export type TaskTemporaryEmployee = {
   assignmentId: string;
   assignmentType: 'TEMPORARY';
   status?: Task['status'];
+  assignedByUserId?: string | null;
+  assignedByName?: string | null;
+  assignedSupervisorUserId?: string | null;
   assignedSupervisorName?: string | null;
   canRecordProgress?: boolean;
+  canRequestReschedule?: boolean;
+  frozen?: boolean;
+  dueDate?: string | null;
   latestProgress?: TaskProgressPreview | null;
+  reporting?: {
+    collectorEmployeeId: string | null;
+    collectorName: string | null;
+    revision: number;
+    submitted: boolean;
+  } | null;
+};
+export type ReportingAssignment = {
+  assignmentId: string;
+  temporaryEmployeeId: string;
+  temporaryEmployeeName: string;
+  status: Task['status'];
+  revision: number;
+  submitted: boolean;
+  awaitingDailySubmission: boolean;
+  hierarchyCompleted: boolean;
+  canRequestReschedule?: boolean;
+  frozen?: boolean;
+  dueDate?: string | null;
 };
 export type Task = {
   id: string;
@@ -69,12 +94,21 @@ export type Task = {
   assignedEmployeeIds: string[];
   temporaryEmployeeIds?: string[];
   temporaryEmployees?: TaskTemporaryEmployee[];
+  reportingAssignments?: ReportingAssignment[];
+  ownAssignmentStatus?: Task['status'] | null;
+  ownAssignmentInTab?: boolean;
+  ownAssignmentId?: string | null;
+  ownAssignmentFrozen?: boolean;
+  canRequestReschedule?: boolean;
   shopId: string | null;
   departmentId: string | null;
   departmentName: string | null;
   assignedByName?: string | null;
+  creatorId?: string | null;
   creatorName?: string | null;
+  originalAssignerId?: string | null;
   originalAssignerName?: string | null;
+  currentAssignerId?: string | null;
   currentAssignerName?: string | null;
   assignedEmployees: Pick<Employee, 'id' | 'name' | 'roles' | 'active'>[];
   createdAt?: string | null;

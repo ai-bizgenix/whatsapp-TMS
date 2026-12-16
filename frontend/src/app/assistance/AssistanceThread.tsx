@@ -10,7 +10,11 @@ import { assistanceTaskDescription } from './task-description';
 
 type Detail = AssistanceConversation & AssistancePagination & { messages: AssistanceMessage[] };
 
-export function AssistanceThread({ companyId, id, onReply }: ConversationLink & { onReply?: () => void }) {
+export function AssistanceThread({ companyId, id, onReply, showTaskDetails = true, compact = false }: ConversationLink & {
+  onReply?: () => void;
+  showTaskDetails?: boolean;
+  compact?: boolean;
+}) {
   const [detail, setDetail] = useState<Detail>();
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
@@ -88,7 +92,8 @@ export function AssistanceThread({ companyId, id, onReply }: ConversationLink & 
       {!detail && !error ? <p role="status" className="text-sm text-[var(--muted)]">Loading conversation…</p> : null}
       {detail && !error ? (
         <>
-          <section aria-label="Task details" className="grid gap-3 rounded-xl border border-[var(--line)] bg-[var(--workspace-field-bg)] p-3 sm:p-4">
+          {compact ? <h2 className="text-lg font-semibold [overflow-wrap:anywhere]">{detail.taskTitle}</h2> : null}
+          {showTaskDetails && !compact ? <section aria-label="Task details" className="grid gap-3 rounded-xl border border-[var(--line)] bg-[var(--workspace-field-bg)] p-3 sm:p-4">
             <div>
               <p className="text-sm font-medium text-[var(--muted)]">Task</p>
               <h2 className="mt-0.5 text-lg leading-snug font-semibold [overflow-wrap:anywhere]">{detail.taskTitle}</h2>
@@ -114,22 +119,28 @@ export function AssistanceThread({ companyId, id, onReply }: ConversationLink & 
                 {assistanceTaskDescription(detail) || 'No description provided.'}
               </p>
             </div>
-          </section>
+          </section> : null}
           <section aria-label="Conversation" className="grid gap-2.5">
-            <h2 className="font-semibold">Conversation</h2>
+            {compact ? null : <h2 className="font-semibold">Conversation</h2>}
             <ol aria-label="Messages" className="grid gap-2">
               {detail.messages.map((message) => (
                 <li key={message.id} className={`min-w-0 rounded-xl border border-[var(--line)] px-3 py-3 sm:px-4 ${message.fromRequester ? 'bg-[var(--surface-strong)]' : 'bg-[var(--workspace-accent-soft)]'}`}>
-                  <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
-                    <p className="min-w-0 text-sm [overflow-wrap:anywhere]">
-                      <strong>{message.fromRequester ? 'Request' : 'Reply'}</strong>
-                      <span className={`ml-2 ${message.own ? 'text-[var(--muted)]' : 'font-bold text-[var(--text)]'}`}>
-                        {message.sender}
-                      </span>
-                    </p>
-                    <time className="text-xs text-[var(--muted)]" dateTime={message.createdAt}>{formatDateTimeInIndia(message.createdAt)}</time>
-                  </div>
-                  <p className="mt-1.5 whitespace-pre-wrap [overflow-wrap:anywhere]">{message.content}</p>
+                  {compact ? (
+                    <p className="whitespace-pre-wrap [overflow-wrap:anywhere]"><strong>{message.sender}:</strong>{' '}{message.content}</p>
+                  ) : (
+                    <>
+                      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+                        <p className="min-w-0 text-sm [overflow-wrap:anywhere]">
+                          <strong>{message.fromRequester ? 'Request' : 'Reply'}</strong>
+                          <span className={`ml-2 ${message.own ? 'text-[var(--muted)]' : 'font-bold text-[var(--text)]'}`}>
+                            {message.sender}
+                          </span>
+                        </p>
+                        <time className="text-xs text-[var(--muted)]" dateTime={message.createdAt}>{formatDateTimeInIndia(message.createdAt)}</time>
+                      </div>
+                      <p className="mt-1.5 whitespace-pre-wrap [overflow-wrap:anywhere]">{message.content}</p>
+                    </>
+                  )}
                 </li>
               ))}
             </ol>
@@ -137,7 +148,7 @@ export function AssistanceThread({ companyId, id, onReply }: ConversationLink & 
           {detail.total > detail.perPage ? <PaginationBar itemLabel="Messages" {...detail}
             totalPages={Math.ceil(detail.total / detail.perPage)} busy={requestedPage !== page}
             onPageChange={(next) => setPage(next === Math.ceil(detail.total / detail.perPage) ? undefined : next)} /> : null}
-          {!detail.sent && !detail.replied ? <AssistanceMessageForm onSubmit={reply} /> : (
+          {!detail.sent && !detail.replied ? <AssistanceMessageForm compactReply={compact} onSubmit={reply} /> : (
             <p role="status" className="text-sm text-[var(--muted)] [overflow-wrap:anywhere]">
               {detail.replied ? (detail.sent ? 'Reply received' : 'Reply sent') : `Waiting for ${detail.recipientName} to reply.`}
             </p>

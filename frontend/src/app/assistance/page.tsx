@@ -167,7 +167,8 @@ function AssistanceWorkspace() {
                   Back to requests
                 </Link>
               </div>
-              <AssistanceThread key={selected.companyId + ':' + selected.id} {...selected} onReply={() => setAttempt((n) => n + 1)} />
+              <AssistanceThread key={selected.companyId + ':' + selected.id} {...selected} compact={supervisor}
+                onReply={() => setAttempt((n) => n + 1)} />
             </section>
           ) : (
             <div className="workspace-panel hidden min-h-52 place-content-center justify-items-center gap-3 p-6 text-center lg:grid">

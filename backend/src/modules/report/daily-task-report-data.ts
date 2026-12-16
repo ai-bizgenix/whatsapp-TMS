@@ -1,6 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
 import type { EntityManager } from 'typeorm';
 import { temporaryAssignmentSupervisor } from '../task/task-visibility';
+import { unfrozenAssignment } from '../task/task-reschedule-visibility';
 
 export type DailyTaskReportCode = 'PSA' | 'PDC' | 'AN';
 
@@ -75,6 +76,7 @@ type ReportTaskRow = Omit<
   DailyTaskReportTask,
   'originalAssigneeNames' | 'assignmentChains' | 'updateText'
 > & {
+  frozenWork?: 'ALL' | 'SOME' | null;
   originals: OriginalAssignee[];
   forwards: Forward[];
 };
@@ -129,7 +131,12 @@ END`;
 
 // Some migrated direct items have no independent receipt event for the reroute.
 // When a later write obscures the reroute date, suppress the ambiguous stage.
-const hierarchyProjection = `
+const hierarchyProjection = (reporting: boolean) => {
+  const workerName = reporting
+    ? `CASE WHEN a.employee_id IS NULL THEN e.name || ' for ' || p.employee_name || ' (Temporary)'
+         ELSE COALESCE(p.employee_name, e.name) END`
+    : 'COALESCE(p.employee_name, e.name)';
+  return `
   , hierarchy_activity AS (
     SELECT h.company_id, h.task_id, h.assignment_id, h.item_id
     FROM tasks_in_scope t
@@ -150,7 +157,7 @@ const hierarchyProjection = `
   ), hierarchy_cycles AS (
     SELECT i.company_id, i.task_id, i.assignment_id, i.id AS review_item_id,
       p.id AS progress_update_id, p.kind::text AS kind, p.recorded_at,
-      COALESCE(p.employee_name, e.name) AS employee_name, p.note,
+      ${workerName} AS employee_name, p.note,
       ${photoUpdateId} AS photo_update_id,
       CASE WHEN p.photo_drive_file_id IS NOT NULL THEN p.photo_drive_web_view_link END AS photo_link,
       CASE WHEN i.updated_at < bounds.day_end THEN i.stage
@@ -161,7 +168,17 @@ const hierarchyProjection = `
     FROM tasks_in_scope t
     JOIN public.task_hierarchy_items i ON i.company_id = t.company_id AND i.task_id = t.id
     JOIN public.task_assignments a ON a.company_id = i.company_id AND a.task_id = i.task_id AND a.id = i.assignment_id
-    JOIN public.employees e ON e.company_id = a.company_id AND e.id = a.employee_id
+    ${
+      reporting
+        ? `LEFT JOIN public.temporary_reporting_submissions submitted ON submitted.company_id = i.company_id
+      AND submitted.task_id = i.task_id AND submitted.assignment_id = i.assignment_id
+      AND submitted.hierarchy_item_id = i.id AND submitted.progress_update_id = i.progress_update_id
+      AND submitted.submitted_by_user_id = i.employee_user_id
+    LEFT JOIN public.company_memberships collector ON collector.company_id = submitted.company_id
+      AND collector.user_id = submitted.submitted_by_user_id`
+        : ''
+    }
+    JOIN public.employees e ON e.company_id = a.company_id AND e.id = ${reporting ? 'COALESCE(a.employee_id, collector.employee_id)' : 'a.employee_id'}
     JOIN public.task_progress_updates p ON p.company_id = i.company_id AND p.assignment_id = i.assignment_id
       AND p.id = i.progress_update_id AND p.recorded_by_user_id = i.employee_user_id
     CROSS JOIN bounds
@@ -181,15 +198,23 @@ const hierarchyProjection = `
       ))
   ), employee_quick_updates AS (
     SELECT a.task_id, a.id AS assignment_id, p.id, p.kind::text AS kind,
-           COALESCE(p.employee_name, e.name) AS employee_name, p.note, p.recorded_at,
+           ${workerName} AS employee_name, p.note, p.recorded_at,
            ${photoUpdateId} AS photo_update_id,
            CASE WHEN p.photo_drive_file_id IS NOT NULL THEN p.photo_drive_web_view_link END AS photo_link
     FROM tasks_in_scope t
     JOIN public.task_assignments a ON a.company_id = t.company_id AND a.task_id = t.id
     JOIN public.task_progress_updates p ON p.company_id = a.company_id AND p.assignment_id = a.id
-    JOIN public.employees e ON e.company_id = a.company_id AND e.id = a.employee_id
-    JOIN public.company_memberships member ON member.company_id = a.company_id AND member.employee_id = a.employee_id
+    JOIN public.company_memberships member ON member.company_id = a.company_id
       AND member.user_id = p.recorded_by_user_id AND member.role = 'EMPLOYEE'
+      AND (member.employee_id = a.employee_id${
+        reporting
+          ? ` OR (a.assignment_type = 'TEMPORARY' AND EXISTS (
+        SELECT 1 FROM public.temporary_reporting_responsibilities r
+        WHERE r.company_id = a.company_id AND r.assignment_id = a.id
+      ))`
+          : ''
+      })
+    JOIN public.employees e ON e.company_id = a.company_id AND e.id = member.employee_id
     CROSS JOIN bounds
     WHERE p.source = 'WEB' AND p.kind IN ('COMPLETED', 'PROGRESS')
       AND p.recorded_at >= bounds.day_start AND p.recorded_at < bounds.day_end
@@ -233,8 +258,9 @@ const hierarchyProjection = `
     ) AS updates
     FROM hierarchy_rows GROUP BY task_id
   )`;
+};
 
-const temporaryProjection = () => `
+const temporaryProjection = (reporting: boolean) => `
   , temporary_roster AS (
     SELECT DISTINCT ON (a.task_id, a.temporary_employee_id)
       a.task_id, a.temporary_employee_id,
@@ -277,6 +303,12 @@ const temporaryProjection = () => `
   ), latest_temporary_notes AS (
     SELECT DISTINCT ON (a.task_id, a.temporary_employee_id)
       a.task_id, a.temporary_employee_id, p.id, p.recorded_at,
+      ${
+        reporting
+          ? `CASE WHEN submitted.progress_update_id IS NOT NULL THEN ${photoUpdateId} END AS photo_update_id,
+      CASE WHEN submitted.progress_update_id IS NOT NULL THEN p.photo_drive_web_view_link END AS photo_link,`
+          : ''
+      }
       COALESCE(CASE WHEN recorder.is_shared_team_account THEN staff.name END, recorder.display_name)
         || ' for ' || COALESCE(p.employee_name, te.name) || ' (Temporary)' AS "personName",
       CASE WHEN p.kind = 'INCOMPLETE' THEN concat_ws(E'\\n', 'Incomplete: ' || p.incomplete_reason,
@@ -288,6 +320,13 @@ const temporaryProjection = () => `
     JOIN public.temporary_employees te ON te.company_id = a.company_id AND te.id = a.temporary_employee_id
     JOIN public.task_progress_updates p ON p.company_id = a.company_id AND p.assignment_id = a.id
     JOIN public.users recorder ON recorder.id = p.recorded_by_user_id
+    ${
+      reporting
+        ? `LEFT JOIN public.temporary_reporting_submissions submitted ON submitted.company_id = a.company_id
+      AND submitted.assignment_id = a.id AND submitted.progress_update_id = p.id AND submitted.supervisor_report_id IS NOT NULL
+      AND submitted.submitted_at < ($3::date + 1)::timestamp AT TIME ZONE 'Asia/Kolkata'`
+        : ''
+    }
     LEFT JOIN public.company_memberships membership ON membership.company_id = a.company_id AND membership.user_id = recorder.id
     LEFT JOIN public.employees staff ON staff.company_id = membership.company_id AND staff.id = membership.employee_id
     CROSS JOIN bounds
@@ -300,6 +339,8 @@ const temporaryProjection = () => `
 const reportTasks = (
   hierarchyAvailable: boolean,
   temporaryAvailable: boolean,
+  reportingAvailable: boolean,
+  reschedules: boolean,
 ) => `
   WITH bounds AS (
     SELECT $3::date::timestamp AT TIME ZONE 'Asia/Kolkata' AS day_start,
@@ -312,7 +353,7 @@ const reportTasks = (
       AND (t.shop_id = $2::uuid OR ($2::uuid IS NULL AND t.shop_id IS NULL))
       AND (t.status <> 'COMPLETED' OR
            (t.completed_at >= bounds.day_start AND t.completed_at < bounds.day_end))
-  )${hierarchyAvailable ? hierarchyProjection : ''}${temporaryAvailable ? temporaryProjection() : ''}, eligible_updates AS (
+  )${hierarchyAvailable ? hierarchyProjection(reportingAvailable) : ''}${temporaryAvailable ? temporaryProjection(reportingAvailable) : ''}, eligible_updates AS (
     SELECT a.task_id, a.employee_id, p.id, p.recorded_at,
            COALESCE(p.employee_name, e.name) AS "personName",
            CASE WHEN p.note ~ '[^[:space:]]' THEN p.note END AS note,
@@ -343,7 +384,7 @@ const reportTasks = (
     ${
       temporaryAvailable
         ? `UNION ALL
-    SELECT task_id, temporary_employee_id, id, recorded_at, "personName", note, NULL::uuid, NULL::text
+    SELECT task_id, temporary_employee_id, id, recorded_at, "personName", note, ${reportingAvailable ? 'photo_update_id, photo_link' : 'NULL::uuid, NULL::text'}
     FROM latest_temporary_notes`
         : ''
     }
@@ -365,6 +406,18 @@ const reportTasks = (
     GROUP BY task_id
   )
   SELECT t.id, t.title, t.description, t.status,
+    ${
+      reschedules
+        ? `(SELECT CASE count(*) FILTER (WHERE NOT (${unfrozenAssignment('work', 'snapshot.as_of')}))
+             WHEN 0 THEN NULL WHEN count(*) THEN 'ALL' ELSE 'SOME' END
+       FROM public.task_assignments work
+       CROSS JOIN (SELECT LEAST(day_end - interval '1 microsecond', statement_timestamp()) AS as_of FROM bounds) snapshot
+       WHERE work.company_id = t.company_id AND work.task_id = t.id
+         AND work.assigned_at <= snapshot.as_of
+         AND (work.unassigned_at IS NULL OR work.unassigned_at > snapshot.as_of)
+         AND (work.completed_at IS NULL OR work.completed_at > snapshot.as_of)) AS "frozenWork",`
+        : ''
+    }
     COALESCE(initial.actor_name, assigner.display_name) AS "originalAssigner",
     COALESCE(originals.roster, '[]'::jsonb) AS originals,
     COALESCE(forwards.edges, '[]'::jsonb) AS forwards,
@@ -491,15 +544,21 @@ export async function readDailyTaskReportData(
   const [schema]: {
     hierarchyAvailable: boolean;
     temporaryAvailable: boolean;
+    reportingAvailable: boolean;
+    reschedules: boolean;
   }[] = await db.query(`
     SELECT to_regclass('public.task_hierarchy_items') IS NOT NULL
       AND to_regclass('public.task_hierarchy_events') IS NOT NULL AS "hierarchyAvailable",
-      to_regclass('public.temporary_employees') IS NOT NULL AS "temporaryAvailable"
+      to_regclass('public.temporary_employees') IS NOT NULL AS "temporaryAvailable",
+      to_regclass('public.temporary_reporting_submissions') IS NOT NULL AS "reportingAvailable",
+      to_regclass('public.task_reschedule_requests') IS NOT NULL AS reschedules
   `);
   const rows: ReportTaskRow[] = await db.query(
     reportTasks(
       schema?.hierarchyAvailable === true,
       schema?.temporaryAvailable === true,
+      schema?.reportingAvailable === true,
+      schema?.reschedules === true,
     ),
     [companyId, shopId, reportDate],
   );
@@ -514,6 +573,7 @@ export async function readDailyTaskReportData(
         forwards,
         hierarchyUpdates,
         temporaryAssignments,
+        frozenWork,
         ...task
       }) => ({
         ...task,
@@ -526,7 +586,12 @@ export async function readDailyTaskReportData(
             .flatMap(({ personName, note }) =>
               note === null ? [] : [`${personName}: ${note}`],
             )
-            .join('\n') || 'No Update',
+            .join('\n') ||
+          (frozenWork === 'ALL'
+            ? 'Frozen - no update required'
+            : frozenWork === 'SOME' && !hierarchyUpdates?.length
+              ? 'No update for active assignments'
+              : 'No Update'),
       }),
     ),
   };
