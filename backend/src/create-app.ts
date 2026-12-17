@@ -1,7 +1,7 @@
 import { requireJwtSecret } from './modules/auth/session-config';
 import { INestApplication } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { json, urlencoded } from 'express';
+import { json, urlencoded, type Request, type Response } from 'express';
 import { AppModule } from './app.module';
 import { isIsolatedTest, assertIsolatedTest } from './testing/isolation';
 import { baselineHttpMiddleware } from './testing/metrics';
@@ -93,6 +93,11 @@ export async function createApp(): Promise<INestApplication> {
     },
     credentials: true,
   });
+  app
+    .getHttpAdapter()
+    .get('/health', (_request: Request, response: Response) => {
+      response.status(200).json({ status: 'ok' });
+    });
   app.setGlobalPrefix('api');
 
   return app;
