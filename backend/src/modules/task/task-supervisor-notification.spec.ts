@@ -139,6 +139,10 @@ function fixture({
     }
     if (sql.includes('FROM pg_catalog.pg_attribute'))
       return [{ available: true }];
+    if (sql.includes("to_regclass('public.task_assignment_notifications')"))
+      return [{ available: true }];
+    if (sql.startsWith('INSERT INTO public.task_assignment_notifications'))
+      return [];
     if (sql.includes('INSERT INTO public.tasks')) {
       const id = uuid(nextTask++);
       active.set(id, []);

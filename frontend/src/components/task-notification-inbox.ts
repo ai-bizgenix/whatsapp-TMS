@@ -1,4 +1,4 @@
-export type TaskNoticeKind = 'deletion' | 'reporting' | 'reschedule';
+export type TaskNoticeKind = 'deletion' | 'reporting' | 'reschedule' | 'assignment';
 
 type NoticeSummary = {
   id: string;
@@ -11,7 +11,12 @@ type RescheduleNotice = NoticeSummary & {
   kind: 'ADMIN_RETURN' | 'SUPERVISOR_MESSAGE';
   requestId: string;
 };
-export type TaskNotice = NoticeSummary | RescheduleNotice;
+type AssignmentNotice = NoticeSummary & { taskId: string };
+export type TaskNotice = NoticeSummary | RescheduleNotice | AssignmentNotice;
+
+export function assignmentNoticeHref(notice: AssignmentNotice) {
+  return '/tasks?' + new URLSearchParams({ taskId: notice.taskId, company: notice.companyId });
+}
 
 export function rescheduleNoticeHref(notice: RescheduleNotice) {
   return '/tasks?' + new URLSearchParams({ view: 'freeze', requestId: notice.requestId, company: notice.companyId });
@@ -24,7 +29,8 @@ export function readTaskInbox(kind: TaskNoticeKind, value: unknown, role?: strin
   const inbox = value as Record<string, unknown>;
   const { unread, latestChangeId } = inbox;
   if (typeof unread !== 'number' || !Number.isSafeInteger(unread) || unread < 0 || !Array.isArray(inbox.previews)) return;
-  if (kind !== 'deletion' && latestChangeId !== null && typeof latestChangeId !== 'string') return;
+  const tracksChanges = kind === 'reporting' || kind === 'reschedule';
+  if (tracksChanges && latestChangeId !== null && typeof latestChangeId !== 'string') return;
   const previews: TaskNotice[] = [];
   const seen = new Set<string>();
   for (const notice of inbox.previews) {
@@ -33,6 +39,17 @@ export function readTaskInbox(kind: TaskNoticeKind, value: unknown, role?: strin
     if (typeof id !== 'string' || !id || typeof companyId !== 'string' || !companyId || typeof taskTitle !== 'string') return;
     if (seen.has(id)) continue;
     seen.add(id);
+    if (kind === 'assignment') {
+      if (role !== 'EMPLOYEE' && role !== 'SUPERVISOR') return;
+      if (notice.kind !== 'ASSIGNED' && (notice.kind !== 'FORWARDED' || role !== 'EMPLOYEE')) return;
+      const { taskId, actorName, referenceId } = notice;
+      if (typeof taskId !== 'string' || !taskId ||
+          typeof actorName !== 'string' || !actorName.trim() ||
+          typeof referenceId !== 'string' || !referenceId.trim()) return;
+      const action = notice.kind === 'ASSIGNED' ? 'Assigned' : 'Forwarded';
+      previews.push({ id, companyId, taskId, taskTitle, message: `${action} by ${actorName} · ${referenceId}` });
+      continue;
+    }
     if (kind === 'reschedule') {
       if (role !== 'EMPLOYEE' && role !== 'SUPERVISOR') return;
       if (notice.kind === 'ADMIN_RETURN' && role !== 'SUPERVISOR') return;
@@ -52,5 +69,5 @@ export function readTaskInbox(kind: TaskNoticeKind, value: unknown, role?: strin
     }
     previews.push({ id, companyId, taskTitle, message });
   }
-  return { unread, previews, ...(kind !== 'deletion' && { latestChangeId: typeof latestChangeId === 'string' ? latestChangeId : null }) };
+  return { unread, previews, ...(tracksChanges && { latestChangeId: typeof latestChangeId === 'string' ? latestChangeId : null }) };
 }

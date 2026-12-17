@@ -1,8 +1,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { readTaskInbox, rescheduleNoticeHref } from '../src/components/task-notification-inbox.ts';
+import { assignmentNoticeHref, readTaskInbox, rescheduleNoticeHref } from '../src/components/task-notification-inbox.ts';
 
 const notice = { id: 'added', companyId: 'shop', taskId: 'task', assignmentId: 'assignment', taskTitle: 'Check boxes' };
+
+test('renders assignment and forwarding notices with an actor and a company-scoped task link', () => {
+  const assignment = { ...notice, kind: 'ASSIGNED', actorName: 'Admin One', referenceId: 'TSK-ABC123' };
+  const forward = { ...assignment, id: 'forwarded', kind: 'FORWARDED', actorName: 'Supervisor One' };
+  const inbox = readTaskInbox('assignment', { unread: 2, previews: [assignment, forward, forward] }, 'EMPLOYEE');
+  assert.equal(inbox.unread, 2);
+  assert.deepEqual(inbox.previews.map(({ message }) => message), [
+    'Assigned by Admin One · TSK-ABC123', 'Forwarded by Supervisor One · TSK-ABC123',
+  ]);
+  assert.equal(assignmentNoticeHref(inbox.previews[1]), '/tasks?taskId=task&company=shop');
+  assert.equal(readTaskInbox('assignment', { unread: 1, previews: [assignment] }, 'SUPERVISOR').previews.length, 1);
+  assert.equal(readTaskInbox('assignment', { unread: 1, previews: [forward] }, 'SUPERVISOR'), undefined);
+  assert.deepEqual(readTaskInbox('assignment', { unread: 0, previews: [] }, 'EMPLOYEE'), { unread: 0, previews: [] });
+});
 
 test('shows both reporting changes once and keeps the server unread count', () => {
   const added = { ...notice, kind: 'ADDED' };

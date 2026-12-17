@@ -80,6 +80,10 @@ function fixture({
       if (sql.startsWith('SELECT pg_advisory_xact_lock')) return [];
       if (sql.startsWith('INSERT INTO public.task_assignments'))
         return [{ id: employeeAssignmentId }];
+      if (sql.includes("to_regclass('public.task_assignment_notifications')"))
+        return [{ available: true }];
+      if (sql.startsWith('INSERT INTO public.task_assignment_notifications'))
+        return [];
       if (sql.startsWith('INSERT INTO public.task_assignment_history'))
         return [];
       if (
@@ -235,8 +239,8 @@ describe('shared forwarding write', () => {
     );
   });
 
-  it('keeps the existing Web response free of the internal assignment id', async () => {
-    const { tasks } = fixture();
+  it('notifies the new Web forwarding recipient and preserves the response', async () => {
+    const { tasks, query } = fixture();
     await expect(
       tasks.forward('web-session', companyId, taskId, {
         employeeId: selectedEmployeeId,
@@ -245,6 +249,31 @@ describe('shared forwarding write', () => {
       task: taskResult,
       added: true,
     });
+    const notices = query.mock.calls.filter(([sql]) =>
+      sql.startsWith('INSERT INTO public.task_assignment_notifications'),
+    );
+    expect(notices).toHaveLength(1);
+    expect(notices[0][1]).toEqual([
+      companyId,
+      [employeeAssignmentId],
+      'FORWARDED',
+      actor.display_name,
+      actor.id,
+    ]);
+  });
+
+  it('does not record a Web notification for an already-assigned recipient', async () => {
+    const { tasks, query } = fixture({ alreadyAssigned: true });
+    await expect(
+      tasks.forward('web-session', companyId, taskId, {
+        employeeId: selectedEmployeeId,
+      }),
+    ).resolves.toEqual({ task: taskResult, added: false });
+    expect(
+      query.mock.calls.some(([sql]) =>
+        sql.includes('task_assignment_notifications'),
+      ),
+    ).toBe(false);
   });
 
   it('returns added false for an active assignee without writing another assignment or history', async () => {

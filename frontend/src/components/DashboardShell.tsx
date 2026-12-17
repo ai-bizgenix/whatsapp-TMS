@@ -26,7 +26,7 @@ import { useCompanies } from '../app/companies/company-workspace';
 import { CompanyPicker } from './CompanyPicker';
 import { BrandedLoader } from './BrandedLoader';
 import { useTaskNotifications } from './useTaskNotifications';
-import { rescheduleNoticeHref } from './task-notification-inbox';
+import { assignmentNoticeHref, rescheduleNoticeHref } from './task-notification-inbox';
 
 const navigationId = 'workspace-navigation';
 const desktopLayout = '(min-width: 64rem)';
@@ -253,7 +253,8 @@ export function DashboardTopbar({
   const deletions = useTaskNotifications('deletion', taskRecipient, notificationOpen);
   const reports = useTaskNotifications('reporting', primaryRole === 'EMPLOYEE', notificationOpen);
   const reschedules = useTaskNotifications('reschedule', taskRecipient, notificationOpen);
-  const taskUnreadCount = (deletions.data?.unread ?? 0) + (reports.data?.unread ?? 0) + (reschedules.data?.unread ?? 0);
+  const assignments = useTaskNotifications('assignment', taskRecipient, notificationOpen);
+  const taskUnreadCount = (deletions.data?.unread ?? 0) + (reports.data?.unread ?? 0) + (reschedules.data?.unread ?? 0) + (assignments.data?.unread ?? 0);
   const unreadCount = (unreadNotifications?.unread ?? 0) + taskUnreadCount;
   const roleLabel = primaryRole ? formatRoleName(primaryRole) : undefined;
   const avatarInitials =
@@ -385,6 +386,7 @@ export function DashboardTopbar({
                   ['deletion', 'Unread task deletion notifications', deletions],
                   ['reporting', 'Unread reporting notifications', reports],
                   ['reschedule', 'Unread reschedule notifications', reschedules],
+                  ['assignment', 'Unread task assignment notifications', assignments],
                 ] as const).map(([kind, label, notices]) => (
                   <Fragment key={kind}>
                     {notices.error ? <p role="status" className="px-2.5 py-2 text-sm text-[var(--muted)]">{notices.error}</p> : null}
@@ -406,7 +408,12 @@ export function DashboardTopbar({
                               </span> : null}
                               <span className="block whitespace-pre-wrap text-sm text-[var(--text)]">{notice.message}</span>
                             </div> : <p className="min-w-0 flex-1 py-1 [overflow-wrap:anywhere]">
-                              <strong className="block text-[var(--text)]">{notice.taskTitle}</strong>
+                              {'taskId' in notice ? (
+                                <Link href={assignmentNoticeHref(notice)} onNavigate={() => setNotificationOpen(false)}
+                                  className="block font-bold text-[var(--text)]">
+                                  {notice.taskTitle}
+                                </Link>
+                              ) : <strong className="block text-[var(--text)]">{notice.taskTitle}</strong>}
                               <span className="text-xs text-[var(--muted)]">{notice.message}</span>
                             </p>}
                             <button type="button" className="workspace-icon-button min-h-11 min-w-11 shrink-0" title="Mark as read"

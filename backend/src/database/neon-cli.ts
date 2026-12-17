@@ -39,6 +39,7 @@ import { ExpandTaskRecurrenceMonthDays1795055400053 } from './migration/17950554
 import { CreateTemporaryReportingResponsibilities1795055400054 } from './migration/1795055400054-CreateTemporaryReportingResponsibilities';
 import { CreateTaskRescheduleRequests1795055400055 } from './migration/1795055400055-CreateTaskRescheduleRequests';
 import { CreateWebPush1795055400056 } from './migration/1795055400056-CreateWebPush';
+import { CreateTaskAssignmentNotifications1795055400057 } from './migration/1795055400057-CreateTaskAssignmentNotifications';
 import { reviewNeon } from './neon-review';
 
 export const activeMigrations = [
@@ -63,6 +64,7 @@ export const activeMigrations = [
   CreateTemporaryReportingResponsibilities1795055400054,
   CreateTaskRescheduleRequests1795055400055,
   CreateWebPush1795055400056,
+  CreateTaskAssignmentNotifications1795055400057,
 ];
 
 export async function main(action: string) {

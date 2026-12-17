@@ -24,8 +24,61 @@ const scope: WorkScope = {
 };
 const taskId = '00000000-0000-4000-8000-000000000003';
 const employeeId = '00000000-0000-4000-8000-000000000004';
+const assignmentId = '00000000-0000-4000-8000-000000000005';
 
 describe('Web task creation', () => {
+  it.each(['ADMIN', 'SUPERVISOR'] as const)(
+    'records the %s assignment notice in the task transaction',
+    async (role) => {
+      const query = jest.fn<Promise<unknown[]>, [string, unknown[]?]>(
+        async (sql) => {
+          if (sql.includes('SELECT e.id FROM public.employees'))
+            return [{ id: employeeId }];
+          if (sql.includes('INSERT INTO public.tasks'))
+            return [{ id: taskId, referenceId: 'TSK-ABC123' }];
+          if (sql.includes('INSERT INTO public.task_assignments'))
+            return [{ id: assignmentId }];
+          if (
+            sql.includes("to_regclass('public.task_assignment_notifications')")
+          )
+            return [{ available: true }];
+          if (sql.includes('ORDER BY t.created_at DESC, t.id'))
+            return [{ id: taskId }];
+          return [];
+        },
+      );
+      const manager = { query } as unknown as EntityManager;
+      const core = new CoreService();
+      jest.spyOn(core, 'actor').mockResolvedValue({ ...actor, role });
+      jest
+        .spyOn(core, 'scoped')
+        .mockImplementation(async (_actor, _company, _ownerOnly, operation) =>
+          operation(manager, scope),
+        );
+      await expect(
+        new TaskService(core).create('mock', scope.companyId, {
+          title: 'Check stock',
+          assignedEmployeeIds: [employeeId],
+        }),
+      ).resolves.toEqual({ id: taskId });
+      const insertIndex = query.mock.calls.findIndex(([sql]) =>
+        sql.includes('INSERT INTO public.task_assignments'),
+      );
+      const noticeIndex = query.mock.calls.findIndex(([sql]) =>
+        sql.includes('INSERT INTO public.task_assignment_notifications'),
+      );
+      expect(insertIndex).toBeGreaterThanOrEqual(0);
+      expect(noticeIndex).toBeGreaterThan(insertIndex);
+      expect(query.mock.calls[noticeIndex][1]).toEqual([
+        scope.companyId,
+        [assignmentId],
+        'ASSIGNED',
+        actor.display_name,
+        actor.id,
+      ]);
+    },
+  );
+
   it('preserves the one-time route and sends Repeat through schedule creation', async () => {
     const createTask = jest.fn().mockResolvedValue({ id: taskId });
     const createSchedule = jest.fn().mockResolvedValue({ id: 'schedule' });

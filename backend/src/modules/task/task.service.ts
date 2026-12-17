@@ -26,6 +26,7 @@ import {
 import { SupervisorAssignmentNotifications } from '../whatsapp/supervisor-assignment-notifications.service';
 import { completionPhoto } from './completion-photo';
 import { notifyTaskDeletion } from './task-deletion-notifications';
+import { notifyTaskAssignments } from './task-assignment-notifications';
 import {
   cancelAssignmentReschedules,
   ensureRescheduleRoutingCanChange,
@@ -1729,7 +1730,23 @@ export class TaskService {
     ) => {
       requireTaskBody(body);
       const createTask = (item: Input) =>
-        this.createInCompany(manager, actor, scope, item, undefined, enqueue);
+        this.createInCompany(
+          manager,
+          actor,
+          scope,
+          item,
+          undefined,
+          async (assignments) => {
+            await notifyTaskAssignments(
+              manager,
+              scope.companyId,
+              actor,
+              'ASSIGNED',
+              assignments,
+            );
+            await enqueue(assignments);
+          },
+        );
       if (body.items !== undefined) {
         if (
           !Array.isArray(body.items) ||
@@ -2112,7 +2129,7 @@ export class TaskService {
     );
 
     return this.core.scoped(actor, companyId, false, async (manager, scope) => {
-      const { task, added } = temporary
+      const result = temporary
         ? await this.forwardTemporaryInCompany(
             manager,
             actor,
@@ -2129,7 +2146,20 @@ export class TaskService {
             taskId,
             employeeId,
           );
-      return { task, added };
+      if (
+        result.added &&
+        'assignmentId' in result &&
+        typeof result.assignmentId === 'string'
+      ) {
+        await notifyTaskAssignments(
+          manager,
+          scope.companyId,
+          actor,
+          'FORWARDED',
+          [{ id: result.assignmentId }],
+        );
+      }
+      return { task: result.task, added: result.added };
     });
   }
 

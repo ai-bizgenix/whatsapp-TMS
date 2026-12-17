@@ -14,6 +14,7 @@ const hierarchyOnly = process.argv.includes('--hierarchy-only');
 const adminHierarchyOnly = process.argv.includes('--admin-hierarchy-only');
 const temporaryReviewOnly = process.argv.includes('--temporary-review-only');
 const taskDeleteOnly = process.argv.includes('--task-delete-only');
+const assignmentInboxOnly = process.argv.includes('--assignment-inbox-only');
 const temporaryForwardOnly = process.argv.includes('--temporary-forward-only');
 const reportingOnly = process.argv.includes('--reporting-only');
 const reschedulesOnly = process.argv.includes('--reschedules-only');
@@ -313,6 +314,13 @@ const supervisorDeletionNotice = {
   actorRole: 'SUPERVISOR', createdAt: '2031-01-01T13:00:00.000Z',
 };
 const mockDeletionNotices = { admin: [], supervisor: [priorAdminDeletionNotice], employee: [] };
+const assignmentNotificationPath = '/api/task-assignment-notifications';
+const mockAssignmentNotices = [
+  { id: 'assigned-notice', companyId: company.id, taskId: deletableSupervisorTask.id,
+    taskTitle: 'Assigned stock count', kind: 'ASSIGNED', actorName: 'Admin One', referenceId: 'TSK-ASSIGN' },
+  { id: 'forwarded-notice', companyId: company.id, taskId: deletableForwardedTask.id,
+    taskTitle: 'Forwarded stock count', kind: 'FORWARDED', actorName: 'Preview Supervisor', referenceId: 'TSK-FORWRD' },
+];
 
 function deferred() {
   let release;
@@ -676,7 +684,7 @@ const retryQuery = 'temporary';
 const destinationConflict =
   'Forwarded assignees must belong to the destination department. Explicitly remove those outside the department before moving the task.';
 const refreshedDeadline = '2031-01-02T12:30:00.000Z';
-let role = adminHierarchyOnly || taskDeleteOnly || dashboardsOnly ? 'admin' : photosOnly ? 'employee' : 'supervisor';
+let role = adminHierarchyOnly || taskDeleteOnly || dashboardsOnly ? 'admin' : photosOnly || assignmentInboxOnly ? 'employee' : 'supervisor';
 let singleSupervisorDepartment = false;
 let rejectSearch = true;
 let requireCandidateSearch = false;
@@ -853,6 +861,17 @@ async function mock(url, method, body, scope) {
   const rescheduleResponse = await reschedules?.mock(url, method, body, scope, role);
   if (rescheduleResponse) return rescheduleResponse;
   if (path === '/api/task-reschedule-notifications') return [200, { unread: 0, latestChangeId: null, previews: [] }];
+  if (path === assignmentNotificationPath && method === 'GET') {
+    const previews = assignmentInboxOnly && role === 'employee' ? mockAssignmentNotices : [];
+    return [200, { unread: previews.length, previews }];
+  }
+  if (assignmentInboxOnly && path.startsWith(assignmentNotificationPath + '/') && method === 'PATCH') {
+    const index = mockAssignmentNotices.findIndex(({ id, companyId }) =>
+      path === `${assignmentNotificationPath}/${id}/read` && companyId === scope);
+    assert.ok(index >= 0 && role === 'employee', 'Mark read is scoped to the recipient and company');
+    const [{ id }] = mockAssignmentNotices.splice(index, 1);
+    return [200, { id }];
+  }
   const reportingResponse = reportingFixture?.mock(url, method, body, scope, role);
   if (reportingResponse) return reportingResponse;
   if (path === '/api/task-reporting-notifications') return [200, { unread: 0, latestChangeId: null, previews: [] }];
@@ -895,7 +914,8 @@ async function mock(url, method, body, scope) {
   if (path.startsWith('/api/assistance'))
     return [200, { unread: 0, previews: [] }];
   if (path === deletionNotificationPath && method === 'GET') {
-    const previews = taskDeleteOnly ? mockDeletionNotices[role] : [];
+    const previews = taskDeleteOnly ? mockDeletionNotices[role]
+      : assignmentInboxOnly && role === 'employee' ? [supervisorDeletionNotice] : [];
     return [200, { unread: previews.length, previews }];
   }
   if (taskDeleteOnly && path.startsWith(deletionNotificationPath + '/') && method === 'PATCH') {
@@ -1946,6 +1966,35 @@ scenarios: try {
 
   if (dashboardsOnly) {
     await dashboard.verify({ navigate, switchRole, viewport, evaluate, wait, until, select, click, enterValue, screenshot, requests, errors });
+    break scenarios;
+  }
+  if (assignmentInboxOnly) {
+    const bell = select('button[aria-label^="Notifications"]');
+    const inbox = select('ul[aria-label="Unread task assignment notifications"]');
+    const deletion = select('ul[aria-label="Unread task deletion notifications"]');
+    const read = select('button[aria-label="Mark assignment notification for Assigned stock count as read"]');
+    const forwarded = `(${inbox})?.querySelector('a[href*="delete-forwarded"]')`;
+    await navigate('/tasks');
+    await viewport(1366);
+    await wait(`(${bell})?.getAttribute('aria-label') === 'Notifications, 3 unread'`);
+    await tap(bell);
+    await wait(`(${inbox})?.innerText.includes('Assigned by Admin One') &&
+      (${inbox})?.innerText.includes('Forwarded by Preview Supervisor') &&
+      (${deletion})?.querySelector('strong')?.textContent === ${json(supervisorDeletionNotice.taskTitle)} &&
+      (${deletion}).innerText.includes('Deleted by Supervisor')`);
+    assert.ok(await evaluate(`(${inbox}).querySelector('li').className === (${deletion}).querySelector('li').className`));
+    await screenshot('assignment-inbox-desktop');
+    await viewport(375);
+    await wait(`(${inbox})?.getBoundingClientRect().right <= innerWidth &&
+      document.querySelector('#workspace-navigation')?.getBoundingClientRect().right <= 1`);
+    await screenshot('assignment-inbox-mobile');
+    await tap(read);
+    await wait(`!(${read}) && (${bell})?.getAttribute('aria-label') === 'Notifications, 2 unread'`);
+    await tap(forwarded);
+    await wait(`new URL(location.href).searchParams.get('taskId') === ${json(deletableForwardedTask.id)} &&
+      new URL(location.href).searchParams.get('company') === ${json(company.id)}`);
+    assert.deepEqual(errors, []);
+    console.log('PASS: assignment and forwarding cards, existing deletion card, desktop and mobile bell, mark read, and task navigation.');
     break scenarios;
   }
   if (reschedulesOnly) {

@@ -19,6 +19,7 @@ export function useTaskNotifications(kind: TaskNoticeKind, recipient: boolean, o
     deletion: 'Could not refresh task deletion notifications.',
     reporting: 'Could not load report notifications.',
     reschedule: 'Could not load reschedule notifications.',
+    assignment: 'Could not load task assignment notifications.',
   }[kind];
   const { revision, user } = useSyncExternalStore(subscribeSession, getSessionSnapshot, getServerSessionSnapshot);
   const role = user?.roles[0];
@@ -100,7 +101,7 @@ export function useTaskNotifications(kind: TaskNoticeKind, recipient: boolean, o
         method: 'PATCH', headers: { 'x-company-id': notice.companyId }, signal: request.signal,
       });
       if (!request.isCurrent()) return false;
-      if (kind === 'reschedule' && ack?.id !== notice.id) {
+      if ((kind === 'reschedule' || kind === 'assignment') && ack?.id !== notice.id) {
         update((previous) => ({ ...previous, error: 'Could not confirm this notification was marked as read.' }));
         return false;
       }

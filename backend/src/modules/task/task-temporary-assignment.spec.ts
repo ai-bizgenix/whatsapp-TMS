@@ -84,6 +84,8 @@ function fixture(actor = admin, withTemporaryAssignment = false) {
           ? [{ id: temporaryEmployee.id }]
           : [];
       }
+      if (sql.includes("to_regclass('public.task_assignment_notifications')"))
+        return [{ available: false }];
       if (sql.includes('FROM pg_catalog.pg_attribute'))
         return [{ importanceAvailable: true, temporaryAvailable: true }];
       if (sql.startsWith('SELECT id, status, department_id FROM public.tasks'))
